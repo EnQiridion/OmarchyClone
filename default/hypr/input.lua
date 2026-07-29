@@ -1,5 +1,8 @@
 -- https://wiki.hypr.land/Configuring/Basics/Variables/#input
 
+-- Reads the boot-time console/keyboard settings written by the installer,
+-- used only as a fallback for a system that hasn't configured a layout
+-- through the panel yet.
 local function read_vconsole()
   local values = {}
   local file = io.open("/etc/vconsole.conf", "r")
@@ -21,32 +24,68 @@ local function read_vconsole()
   return values
 end
 
--- Layouts that can't type Latin letters. Keep in sync with the list in
--- etc/mkinitcpio.conf.d/omarchy_hooks.conf.
-local non_latin_layouts =
-  " af am ara bd bg by et ge gr il in iq ir kg kh kz la lk mk mm mn mv np rs ru sy th tj ua "
+-- The keyboard panel (bin/omarchy-keyboard-layout) owns this file: it's the
+-- list of layouts the user picked via "Add language" plus their chosen
+-- switch shortcut. jq is already a hard dependency of the Omarchy CLI
+-- scripts, so shelling out to it here is simpler and less error-prone than
+-- hand-rolling JSON parsing in Lua.
+local STATE_FILE = os.getenv("HOME") .. "/.local/state/omarchy/settings/keyboard.json"
+
+-- Runs a shell command and returns its trimmed stdout, or an empty string
+-- if the command couldn't even be started.
+local function popen_trim(cmd)
+  local handle = io.popen(cmd)
+  if not handle then
+    return ""
+  end
+  local result = handle:read("*a") or ""
+  handle:close()
+  return (result:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Reads one field out of the keyboard state file via jq. Falls back
+-- cleanly if the file is missing, unreadable, or the field isn't set --
+-- Hyprland should never fail to start just because this file is stale
+-- or hasn't been created yet.
+local function state_field(jq_filter, fallback)
+  local cmd = string.format("jq -r %s %q 2>/dev/null", jq_filter, STATE_FILE)
+  local value = popen_trim(cmd)
+  if value == "" or value == "null" then
+    return fallback
+  end
+  return value
+end
 
 local vconsole = read_vconsole()
 
-local kb_layout = vconsole.XKBLAYOUT or "us"
-local kb_variant = vconsole.XKBVARIANT or ""
-local kb_options = "compose:caps,shift:both_capslock"
+local kb_layout = state_field("'[.layouts[].code] | join(\",\")'", vconsole.XKBLAYOUT or "us")
+local switcher = state_field("'.switcher // \"alt_shift\"'", "alt_shift")
 
--- Hyprland resolves keybindings against the first entry in kb_layout, not the
--- layout that's currently active, so Omarchy's Latin-keysym bindings (SUPER + W
--- and friends) only fire when a Latin layout leads. Installing with a non-Latin
--- one would otherwise leave the desktop unusable.
-if non_latin_layouts:find(" " .. kb_layout:match("^[^,]*") .. " ", 1, true) then
-  kb_layout = "us," .. kb_layout
-  kb_variant = "," .. kb_variant
-  -- Reach the original layout with Left Alt + Right Alt.
-  kb_options = kb_options .. ",grp:alts_toggle"
-end
+-- The three switch-shortcut presets offered by the keyboard panel's pill
+-- row, mapped to the matching xkb grp option.
+local SWITCHER_OPTIONS = {
+  alt_shift = "grp:alt_shift_toggle",
+  ctrl_shift = "grp:ctrl_shift_toggle",
+  right_alt = "grp:toggle",
+}
 
+local grp_option = SWITCHER_OPTIONS[switcher] or SWITCHER_OPTIONS.alt_shift
+
+-- Compose is bound to the Menu key, not Caps Lock. "compose:caps" plus
+-- "shift:both_capslock" was tried here -- on real hardware it broke every
+-- switcher preset outright (Alt+Shift, Ctrl+Shift, Right Alt, Right Shift
+-- all stopped switching), not just single-Shift capitalization as originally
+-- suspected. Whatever is going on, that combination isn't safe to ship
+-- alongside grp switching, so it's reverted to the working baseline.
+local kb_options = "compose:menu," .. grp_option
+
+-- Applies everything computed above as Hyprland's live input configuration.
 hl.config({
   input = {
     kb_layout = kb_layout,
-    kb_variant = kb_variant,
+    -- Falls back to "" (xkb's default variant) if the system's vconsole.conf
+    -- never set one, or the user hasn't customized their keyboard variant.
+    kb_variant = vconsole.XKBVARIANT or "",
     kb_model = "",
     kb_options = kb_options,
     kb_rules = "",
@@ -73,3 +112,4 @@ hl.config({
 -- Scroll nicely in the terminal.
 o.window("(Alacritty|kitty|foot)", { scroll_touchpad = 1.5 })
 o.window("com.mitchellh.ghostty", { scroll_touchpad = 0.2 })
+

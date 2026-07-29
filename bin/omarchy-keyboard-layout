@@ -1,0 +1,265 @@
+#!/bin/bash
+
+# omarchy:summary=Get, switch, or configure keyboard layouts
+# omarchy:group=keyboard
+# omarchy:args=[status|available|next|set|add|remove|switcher] [value]
+# omarchy:examples=omarchy keyboard layout add de
+
+set -e
+
+STATE_DIR="$HOME/.local/state/omarchy/settings"
+STATE_FILE="$STATE_DIR/keyboard.json"
+XKB_LIST="/usr/share/X11/xkb/rules/base.lst"
+
+usage() {
+  echo "Usage: omarchy-keyboard-layout [status|available|next|set <code>|add <code>|remove <code>|switcher <preset>|open|bar-icon <status|toggle|show|hide>]" >&2
+  exit 1
+}
+
+# Looks up the human-readable label xkb ships for a given layout code.
+# This is the same file base.lst that `localectl list-x11-keymap-layouts` reads.
+layout_label() {
+  local code=$1
+  awk -v code="$code" '
+    /^! layout/ { insection=1; next }
+    /^!/ { insection=0 }
+    insection && $1 == code {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      sub(/^[^ \t]+[ \t]+/, "", line)
+      print line
+      exit
+    }
+  ' "$XKB_LIST" 2>/dev/null || true
+}
+
+# Every layout code + label xkb knows about, as a JSON array, sorted by label.
+# This feeds the panel's "Add language" search list.
+available_layouts_json() {
+  awk '
+    /^! layout/ { insection=1; next }
+    /^!/ { insection=0 }
+    insection && NF && $1 != "custom" {
+      rest = $0
+      sub(/^[ \t]+/, "", rest)
+      code = $1
+      sub(/^[^ \t]+[ \t]+/, "", rest)
+      printf "%s\t%s\n", code, rest
+    }
+  ' "$XKB_LIST" 2>/dev/null | sort -t $'\t' -k2 | jq -R -s '
+    split("\n") | map(select(length > 0) | split("\t") | {code: .[0], label: .[1]})
+  ' 2>/dev/null || echo "[]"
+}
+
+# Creates the state file on first run, seeded from the system's boot-time
+# keyboard layout so a fresh install starts with something sensible instead
+# of an empty list. Runs once; leaves an existing state file untouched.
+ensure_state() {
+  mkdir -p "$STATE_DIR"
+  [[ -f $STATE_FILE ]] && return
+
+  local primary label
+  primary=$(awk -F= '/^XKBLAYOUT/{gsub(/"/, "", $2); print $2}' /etc/vconsole.conf 2>/dev/null || true)
+  primary=${primary:-us}
+  label=$(layout_label "$primary")
+
+  jq -n --arg code "$primary" --arg label "${label:-$primary}" \
+    '{layouts: [{code: $code, label: $label}], switcher: "alt_shift"}' > "$STATE_FILE"
+}
+
+# Picks the physical keyboard device to act on, ignoring virtual/software
+# devices (input-method frameworks, on-screen keyboards, media buttons)
+# that would otherwise be mistaken for a real keyboard.
+main_keyboard() {
+  hyprctl devices -j 2>/dev/null | jq -r '
+    [.keyboards[] | select(.name | test("virtual|fcitx|ibus|video-bus|buttons"; "i") | not)] as $real
+    | (($real[] | select(.main == true) | .name) // ($real[0].name // empty))
+  ' 2>/dev/null || true
+}
+
+# hyprctl reports the active layout as a human-readable description rather
+# than the xkb code we store internally, so match it against the labels we
+# already saved for the configured layouts rather than re-deriving a code
+# from free text.
+active_index() {
+  local device keymap
+  device=$(main_keyboard)
+  [[ -n $device ]] || { echo 0; return; }
+
+  keymap=$(hyprctl devices -j 2>/dev/null | jq -r --arg dev "$device" \
+    '.keyboards[] | select(.name == $dev) | .active_keymap // ""' 2>/dev/null || true)
+
+  jq -r --arg keymap "$keymap" '
+    ([.layouts[].label] | map(. as $l | (($keymap|ascii_downcase) | contains($l|ascii_downcase)))
+      | index(true)) // 0
+  ' "$STATE_FILE"
+}
+
+# The full state, plus which configured layout is currently active and
+# whether the bar icon is visible -- the single source of truth the panel
+# and CLI both read after every action.
+status_json() {
+  local idx
+  idx=$(active_index)
+  jq --argjson idx "$idx" '. + {active: (.layouts[$idx].code // .layouts[0].code), show_bar_icon: (if .show_bar_icon == null then true else .show_bar_icon end)}' "$STATE_FILE"
+}
+
+# Applies config changes (new layout, new switcher preset) without a full
+# Hyprland restart. Failure is non-fatal -- the state file is already
+# correct, the running session just won't reflect it until the next
+# natural reload.
+reload_hyprland() {
+  hyprctl reload >/dev/null 2>&1 || true
+}
+
+# Applies a jq filter to the state file and writes the result back
+# atomically (write to a temp file, then rename over the original) so a
+# crash or a concurrent read never sees a half-written file.
+write_state() {
+  local filter=$1; shift
+  local tmp
+  (
+    flock -x 200
+    tmp=$(mktemp)
+    jq "$@" "$filter" "$STATE_FILE" > "$tmp"
+    mv "$tmp" "$STATE_FILE"
+  ) 200>"$STATE_FILE.lock"
+}
+
+# Feedback for bar-icon show/hide/toggle (not the plain `status` query),
+# since there's no checkmark in the menu to reflect state instead. Uses the
+# same on-screen-display helper as the other hardware toggles (touchpad,
+# etc.) instead of notify-send, for a consistent look/timing.
+notify_bar_icon() {
+  if [[ $1 == "true" ]]; then
+    omarchy-osd -i keyboard -m "Keyboard layout enabled"
+  else
+    omarchy-osd -i keyboard -m "Keyboard layout disabled"
+  fi
+}
+
+# Entry point: dispatches to the requested action. Every branch ends by
+# printing the current status_json so callers (the panel, the CLI, or a
+# person in a terminal) always get a fresh, consistent snapshot back.
+action=${1:-status}
+ensure_state
+
+case "$action" in
+  status)
+    status_json
+    ;;
+
+  available)
+    available_layouts_json
+    ;;
+
+  next)
+    device=$(main_keyboard)
+    [[ -n $device ]] || { echo "No keyboard device found" >&2; exit 1; }
+    hyprctl switchxkblayout "$device" next >/dev/null
+    status_json
+    ;;
+
+  set)
+    code=${2:-}
+    [[ -n $code ]] || usage
+    device=$(main_keyboard)
+    [[ -n $device ]] || { echo "No keyboard device found" >&2; exit 1; }
+    index=$(jq -r --arg code "$code" '[.layouts[].code] | index($code) // empty' "$STATE_FILE")
+    [[ -n $index ]] || { echo "Layout '$code' is not configured" >&2; exit 1; }
+    hyprctl switchxkblayout "$device" "$index" >/dev/null
+    status_json
+    ;;
+
+  add)
+    code=${2:-}
+    [[ -n $code ]] || usage
+    already=$(jq -r --arg code "$code" '[.layouts[].code] | index($code) // empty' "$STATE_FILE")
+    if [[ -z $already ]]; then
+      label=$(layout_label "$code")
+      [[ -n $label ]] || { echo "Unknown layout '$code'" >&2; exit 1; }
+      write_state '.layouts += [{code: $code, label: $label}]' --arg code "$code" --arg label "$label"
+      reload_hyprland
+    fi
+    status_json
+    ;;
+
+  remove)
+    code=${2:-}
+    [[ -n $code ]] || usage
+    exists=$(jq -r --arg code "$code" '[.layouts[].code] | index($code) // empty' "$STATE_FILE")
+    [[ -n $exists ]] || { echo "Layout '$code' is not configured" >&2; exit 1; }
+    count=$(jq '.layouts | length' "$STATE_FILE")
+    primary_code=$(jq -r '.layouts[0].code // empty' "$STATE_FILE")
+    if [[ $count -gt 1 && $code != "$primary_code" ]]; then
+      write_state '.layouts |= map(select(.code != $code))' --arg code "$code"
+      reload_hyprland
+    fi
+    status_json
+    ;;
+
+  switcher)
+    preset=${2:-}
+    case "$preset" in
+      alt_shift|ctrl_shift|right_alt) ;;
+      *) usage ;;
+    esac
+    write_state '.switcher = $s' --arg s "$preset"
+    reload_hyprland
+    status_json
+    ;;
+
+  # Meant to be called directly by the keyboard-shortcut keybinding, e.g.:
+  #   o.bind("SUPER + CTRL + K", "Keyboard", "omarchy-keyboard-layout open")
+  # Deliberately a single plain subcommand with no shell operators (&&, ;)
+  # or quoting -- o.bind's dispatcher goes through hl.dsp.exec_cmd, which
+  # adds its own layer of escaping, and chained/quoted commands passed
+  # through that layer got mangled in practice. Checking show_bar_icon here
+  # keeps the visibility check entirely inside our own script instead.
+  open)
+    visible=$(jq -r 'if .show_bar_icon == null then true else .show_bar_icon end' "$STATE_FILE")
+    if [[ $visible == "true" ]]; then
+      omarchy-shell shell toggle omarchy.keyboard
+    fi
+    ;;
+
+  # `status` is a plain exit-code query (0 = shown, 1 = hidden) meant for
+  # use as a `checked:` guard in omarchy-menu.jsonc (Trigger > Toggle >
+  # Keyboard Layout). toggle/show/hide are for the corresponding
+  # `action:`, or for manual use. The bar widget picks up the new value on
+  # its next `status` poll, so no Hyprland reload is needed here. A
+  # notification is fired on show/hide/toggle (not on the plain `status`
+  # query) since there's no longer a checkmark in the menu to reflect state.
+  bar-icon)
+    sub=${2:-status}
+    case "$sub" in
+      status)
+        visible=$(jq -r 'if .show_bar_icon == null then true else .show_bar_icon end' "$STATE_FILE")
+        [[ $visible == "true" ]]
+        ;;
+      toggle)
+        write_state '.show_bar_icon = ((if .show_bar_icon == null then true else .show_bar_icon end) | not)'
+        notify_bar_icon "$(jq -r '.show_bar_icon' "$STATE_FILE")"
+        status_json
+        ;;
+      show)
+        write_state '.show_bar_icon = true'
+        notify_bar_icon true
+        status_json
+        ;;
+      hide)
+        write_state '.show_bar_icon = false'
+        notify_bar_icon false
+        status_json
+        ;;
+      *)
+        usage
+        ;;
+    esac
+    ;;
+
+  *)
+    usage
+    ;;
+esac
+
