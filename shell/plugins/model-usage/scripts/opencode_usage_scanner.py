@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Read OpenCode's local SQLite session store and emit compact usage stats.
-
-OpenCode keeps per-session token totals in `~/.local/share/opencode/opencode.db`
-(or `$XDG_DATA_HOME/opencode/opencode.db`). Scanning that table is fast and
-matches the aggregates OpenCode itself tracks. Rate limits are not exposed by
-the local store — this provider reports local stats only.
-
-Output shape matches the fields Codex.qml / Claude.qml expect so Main.qml can
-treat every adapter the same way.
-"""
+"""Report OpenCode usage from assistant-message metadata."""
 
 from __future__ import annotations
 
@@ -22,46 +13,29 @@ from pathlib import Path
 from typing import Any
 
 
-def expand_path(value: str) -> Path:
-  return Path(os.path.expandvars(os.path.expanduser(value))).resolve()
-
-
-def date_string(value: dt.date) -> str:
-  return value.strftime("%Y-%m-%d")
-
-
-def local_today() -> dt.date:
-  return dt.datetime.now().date()
-
-
-def recent_date_strings(today: dt.date | None = None) -> list[str]:
-  day = today or local_today()
-  return [date_string(day - dt.timedelta(days=offset)) for offset in range(6, -1, -1)]
-
-
-def local_day_from_ms(value: Any, fallback: str) -> str:
-  try:
-    ms = float(value)
-  except (TypeError, ValueError):
-    return fallback
-  if ms <= 0:
-    return fallback
-  # OpenCode stores millisecond epoch timestamps.
-  seconds = ms / 1000.0 if ms > 10_000_000_000 else ms
-  try:
-    return date_string(dt.datetime.fromtimestamp(seconds).date())
-  except (OverflowError, OSError, ValueError):
-    return fallback
-
-
 def number(value: Any) -> int:
   try:
-    return max(0, int(round(float(value or 0))))
+    return max(0, int(float(value or 0)))
   except (TypeError, ValueError):
     return 0
 
 
-def empty_bucket() -> dict[str, int]:
+def date_string(day: dt.date) -> str:
+  return day.strftime("%Y-%m-%d")
+
+
+def day_from_ms(value: Any, fallback: str) -> str:
+  try:
+    return date_string(dt.datetime.fromtimestamp(float(value) / 1000).date())
+  except (OSError, TypeError, ValueError):
+    return fallback
+
+
+def recent_dates(today: dt.date) -> list[str]:
+  return [date_string(today - dt.timedelta(days=offset)) for offset in range(6, -1, -1)]
+
+
+def token_bucket() -> dict[str, int]:
   return {
     "inputTokens": 0,
     "outputTokens": 0,
@@ -70,299 +44,197 @@ def empty_bucket() -> dict[str, int]:
   }
 
 
-def default_db_candidates() -> list[Path]:
-  candidates: list[Path] = []
-  env_db = os.environ.get("OPENCODE_DB") or os.environ.get("OPENCODE_DATABASE")
-  if env_db:
-    candidates.append(expand_path(env_db))
-
-  xdg = os.environ.get("XDG_DATA_HOME")
-  if xdg:
-    candidates.append(expand_path(xdg) / "opencode" / "opencode.db")
-
-  candidates.append(Path.home() / ".local" / "share" / "opencode" / "opencode.db")
-  return candidates
-
-
-def resolve_db_path(explicit: str | None) -> Path | None:
-  paths: list[Path] = []
-  if explicit:
-    paths.append(expand_path(explicit))
-  paths.extend(default_db_candidates())
-
-  seen: set[str] = set()
-  for path in paths:
-    key = str(path)
-    if key in seen:
-      continue
-    seen.add(key)
-    if path.is_file():
-      return path
-  return paths[0] if paths else None
-
-
-def model_name(raw: Any) -> str:
-  if raw is None:
-    return "opencode"
-  if isinstance(raw, dict):
-    model_id = str(raw.get("id") or "").strip()
-    if model_id:
-      return model_id
-    provider = str(raw.get("providerID") or raw.get("providerId") or "").strip()
-    return provider or "opencode"
-
-  text = str(raw).strip()
-  if not text:
-    return "opencode"
-  if text[0] == "{":
-    try:
-      return model_name(json.loads(text))
-    except Exception:
-      return text
-  return text
-
-
-def open_readonly(db_path: Path) -> sqlite3.Connection:
-  # Prefer URI readonly so a live OpenCode process holding the WAL does not
-  # block the bar scanner. Fall back to a plain open if the URI form fails.
-  uri = db_path.as_uri() + "?mode=ro"
-  try:
-    conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-  except sqlite3.Error:
-    conn = sqlite3.connect(str(db_path), timeout=2.0)
-  conn.row_factory = sqlite3.Row
-  return conn
-
-
-def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-  try:
-    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
-  except sqlite3.Error:
-    return set()
-  return {str(row["name"] if isinstance(row, sqlite3.Row) else row[1]) for row in rows}
-
-
-def empty_result(
+def result(
   *,
-  ready: bool = True,
-  has_local_stats: bool = False,
+  db_path: Path,
+  has_local_stats: bool,
   status: str = "",
   help_text: str = "",
-  db_path: str = "",
 ) -> dict[str, Any]:
-  today = date_string(local_today())
-  recent_dates = recent_date_strings()
+  today = dt.datetime.now().date()
   return {
-    "ready": ready,
+    "ready": True,
     "hasLocalStats": has_local_stats,
     "todayPrompts": 0,
     "todaySessions": 0,
     "todayTotalTokens": 0,
     "todayTokensByModel": {},
-    "recentDays": [{"date": day, "messageCount": 0} for day in recent_dates],
+    "recentDays": [{"date": day, "messageCount": 0} for day in recent_dates(today)],
     "totalPrompts": 0,
     "totalSessions": 0,
     "activeDays": 0,
     "activeDates": [],
     "modelUsage": {},
-    "rateLimitPercent": -1,
-    "rateLimitLabel": "",
-    "rateLimitResetAt": "",
-    "secondaryRateLimitPercent": -1,
-    "secondaryRateLimitLabel": "",
-    "secondaryRateLimitResetAt": "",
-    "tierLabel": "",
+    "tierLabel": "Local stats" if has_local_stats else "",
     "usageStatusText": status,
     "authHelpText": help_text,
-    "dbPath": db_path,
-    "today": today,
+    "dbPath": str(db_path),
   }
+
+
+def expanded_path(value: str, relative_to: Path) -> Path:
+  path = Path(os.path.expandvars(os.path.expanduser(value)))
+  if not path.is_absolute():
+    path = relative_to / path
+  return path.resolve()
+
+
+def data_home() -> Path:
+  configured = os.environ.get("XDG_DATA_HOME")
+  return expanded_path(configured, Path.home()) if configured else Path.home() / ".local" / "share"
+
+
+def resolve_db_path(explicit: str | None) -> Path:
+  if explicit:
+    return expanded_path(explicit, Path.home())
+
+  opencode_dir = data_home() / "opencode"
+  configured = os.environ.get("OPENCODE_DB") or os.environ.get("OPENCODE_DATABASE")
+  if configured:
+    return expanded_path(configured, opencode_dir)
+
+  stable = opencode_dir / "opencode.db"
+  databases = [stable, *opencode_dir.glob("opencode-*.db")]
+  databases = [path for path in databases if path.is_file()]
+  if databases:
+    return max(databases, key=db_activity)
+  return stable
+
+
+def db_activity(path: Path) -> int:
+  activity = 0
+  for candidate in (path, Path(str(path) + "-wal")):
+    try:
+      activity = max(activity, candidate.stat().st_mtime_ns)
+    except OSError:
+      pass
+  return activity
+
+
+def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+  return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def message_usage(data: Any) -> tuple[str, int, int, int, int] | None:
+  if not isinstance(data, dict) or data.get("role") != "assistant":
+    return None
+
+  tokens = data.get("tokens")
+  if not isinstance(tokens, dict):
+    return None
+  cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+
+  input_tokens = number(tokens.get("input"))
+  output_tokens = number(tokens.get("output")) + number(tokens.get("reasoning"))
+  cache_read = number(cache.get("read"))
+  cache_write = number(cache.get("write"))
+  if input_tokens + output_tokens + cache_read + cache_write == 0:
+    return None
+
+  model = str(data.get("modelID") or data.get("modelId") or "opencode")
+  return model, input_tokens, output_tokens, cache_read, cache_write
 
 
 def scan(db_path: Path) -> dict[str, Any]:
-  today = local_today()
+  output = result(db_path=db_path, has_local_stats=True)
+  today = dt.datetime.now().date()
   today_s = date_string(today)
-  recent_dates = recent_date_strings(today)
-  recent_set = set(recent_dates)
-  recent = {day: {"date": day, "messageCount": 0} for day in recent_dates}
-
-  today_tokens_by_model: dict[str, int] = {}
-  model_usage: dict[str, dict[str, int]] = {}
-  sessions_by_day: dict[str, set[str]] = {day: set() for day in recent_dates}
+  dates = recent_dates(today)
+  recent = {day: 0 for day in dates}
   today_sessions: set[str] = set()
-  active_days: set[str] = set()
-  total_sessions: set[str] = set()
-
-  today_prompts = 0
-  today_total_tokens = 0
-  total_prompts = 0
+  sessions: set[str] = set()
+  active_dates: set[str] = set()
 
   try:
-    conn = open_readonly(db_path)
+    conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)
+    conn.row_factory = sqlite3.Row
   except sqlite3.Error as exc:
-    return empty_result(
+    return result(
+      db_path=db_path,
       has_local_stats=False,
       status="OpenCode database unreadable",
       help_text=str(exc),
-      db_path=str(db_path),
     )
 
   try:
-    columns = table_columns(conn, "session")
-    required = {
-      "id",
-      "time_updated",
-      "tokens_input",
-      "tokens_output",
-      "tokens_cache_read",
-      "tokens_cache_write",
-    }
-    if not required.issubset(columns):
-      return empty_result(
+    required = {"id", "session_id", "time_created", "data"}
+    if not required.issubset(table_columns(conn, "message")):
+      return result(
+        db_path=db_path,
         has_local_stats=False,
         status="OpenCode database schema unsupported",
-        help_text="session table is missing token columns",
-        db_path=str(db_path),
+        help_text="message table is missing usage metadata",
       )
 
-    has_reasoning = "tokens_reasoning" in columns
-    has_model = "model" in columns
-    has_created = "time_created" in columns
+    rows = conn.execute("SELECT id, session_id, time_created, data FROM message")
+    for row in rows:
+      try:
+        data = json.loads(row["data"])
+      except (TypeError, json.JSONDecodeError):
+        continue
 
-    select_cols = [
-      "id",
-      "time_updated",
-      "tokens_input",
-      "tokens_output",
-      "tokens_cache_read",
-      "tokens_cache_write",
-    ]
-    if has_reasoning:
-      select_cols.append("tokens_reasoning")
-    if has_model:
-      select_cols.append("model")
-    if has_created:
-      select_cols.append("time_created")
+      usage = message_usage(data)
+      if usage is None:
+        continue
 
-    query = f"""
-      SELECT {", ".join(select_cols)}
-      FROM session
-      WHERE COALESCE(tokens_input, 0)
-          + COALESCE(tokens_output, 0)
-          + COALESCE(tokens_cache_read, 0)
-          + COALESCE(tokens_cache_write, 0)
-          + COALESCE(tokens_reasoning, 0) > 0
-    """
+      model, input_tokens, output_tokens, cache_read, cache_write = usage
+      total = input_tokens + output_tokens + cache_read + cache_write
+      session_id = str(row["session_id"] or row["id"])
+      day = day_from_ms(row["time_created"], today_s)
 
-    try:
-      rows = conn.execute(query).fetchall()
-    except sqlite3.Error as exc:
-      return empty_result(
-        has_local_stats=False,
-        status="OpenCode scan failed",
-        help_text=str(exc),
-        db_path=str(db_path),
-      )
+      output["totalPrompts"] += 1
+      sessions.add(session_id)
+      active_dates.add(day)
+
+      bucket = output["modelUsage"].setdefault(model, token_bucket())
+      bucket["inputTokens"] += input_tokens
+      bucket["outputTokens"] += output_tokens
+      bucket["cacheReadInputTokens"] += cache_read
+      bucket["cacheCreationInputTokens"] += cache_write
+
+      if day in recent:
+        recent[day] += total
+
+      if day == today_s:
+        output["todayPrompts"] += 1
+        output["todayTotalTokens"] += total
+        output["todayTokensByModel"][model] = output["todayTokensByModel"].get(model, 0) + total
+        today_sessions.add(session_id)
+  except sqlite3.Error as exc:
+    return result(
+      db_path=db_path,
+      has_local_stats=False,
+      status="OpenCode scan failed",
+      help_text=str(exc),
+    )
   finally:
     conn.close()
 
-  for row in rows:
-    session_id = str(row["id"] or "")
-    if not session_id:
-      continue
-
-    input_tokens = number(row["tokens_input"])
-    output_tokens = number(row["tokens_output"])
-    cache_read = number(row["tokens_cache_read"])
-    cache_write = number(row["tokens_cache_write"])
-    reasoning = number(row["tokens_reasoning"]) if has_reasoning else 0
-    # Reasoning is already part of the completion work; fold it into output so
-    # the shared input/output/cache buckets stay consistent with Codex/Claude.
-    output_tokens += reasoning
-
-    total = input_tokens + output_tokens + cache_read + cache_write
-    if total <= 0:
-      continue
-
-    stamp = row["time_updated"]
-    if (stamp is None or number(stamp) <= 0) and has_created:
-      stamp = row["time_created"]
-    day = local_day_from_ms(stamp, today_s)
-    model = model_name(row["model"] if has_model else None)
-
-    total_sessions.add(session_id)
-    # Session rows are aggregates, not per-turn events. Treat each session with
-    # recorded usage as one prompt unit so the panel's prompt counters stay
-    # meaningful without walking the multi-GB message store.
-    total_prompts += 1
-    active_days.add(day)
-
-    bucket = model_usage.setdefault(model, empty_bucket())
-    bucket["inputTokens"] += input_tokens
-    bucket["outputTokens"] += output_tokens
-    bucket["cacheReadInputTokens"] += cache_read
-    bucket["cacheCreationInputTokens"] += cache_write
-
-    if day in recent_set:
-      recent[day]["messageCount"] += total
-      sessions_by_day[day].add(session_id)
-
-    if day == today_s:
-      today_prompts += 1
-      today_sessions.add(session_id)
-      today_total_tokens += total
-      today_tokens_by_model[model] = today_tokens_by_model.get(model, 0) + total
-
-  return {
-    "ready": True,
-    "hasLocalStats": True,
-    "todayPrompts": today_prompts,
-    "todaySessions": len(today_sessions),
-    "todayTotalTokens": today_total_tokens,
-    "todayTokensByModel": today_tokens_by_model,
-    "recentDays": [recent[day] for day in recent_dates],
-    "totalPrompts": total_prompts,
-    "totalSessions": len(total_sessions),
-    "activeDays": len(active_days),
-    "activeDates": sorted(active_days),
-    "modelUsage": model_usage,
-    "rateLimitPercent": -1,
-    "rateLimitLabel": "",
-    "rateLimitResetAt": "",
-    "secondaryRateLimitPercent": -1,
-    "secondaryRateLimitLabel": "",
-    "secondaryRateLimitResetAt": "",
-    "tierLabel": "Local stats",
-    "usageStatusText": "",
-    "authHelpText": "",
-    "dbPath": str(db_path),
-    "today": today_s,
-  }
+  output["recentDays"] = [{"date": day, "messageCount": recent[day]} for day in dates]
+  output["todaySessions"] = len(today_sessions)
+  output["totalSessions"] = len(sessions)
+  output["activeDays"] = len(active_dates)
+  output["activeDates"] = sorted(active_dates)
+  return output
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
   parser = argparse.ArgumentParser(description="Scan OpenCode local usage")
-  parser.add_argument(
-    "db_path",
-    nargs="?",
-    default=None,
-    help="Path to opencode.db (default: XDG/OpenCode data dir)",
-  )
-  args = parser.parse_args(argv)
-
+  parser.add_argument("db_path", nargs="?", help="Optional database path override")
+  args = parser.parse_args()
   db_path = resolve_db_path(args.db_path)
-  if db_path is None or not db_path.is_file():
-    result = empty_result(
+
+  if not db_path.is_file():
+    output = result(
+      db_path=db_path,
       has_local_stats=False,
       status="OpenCode data not found",
-      help_text="No opencode.db under ~/.local/share/opencode (run opencode once).",
-      db_path=str(db_path) if db_path else "",
+      help_text="Run `opencode` once to create its usage database.",
     )
-    print(json.dumps(result, separators=(",", ":")))
-    return 0
+  else:
+    output = scan(db_path)
 
-  result = scan(db_path)
-  print(json.dumps(result, separators=(",", ":")))
+  print(json.dumps(output, separators=(",", ":")))
   return 0
 
 

@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "Model Usage",
-    "description": "One bar icon and one panel: rate-limit meters with pace, today, the last week, and the all-time model breakdown for every subscription.",
+    "description": "One bar icon and one panel for AI coding limits and local model usage.",
     "category": "AI",
     "aliases": ["model-usage"],
     "allowMultiple": false,
@@ -29,8 +29,7 @@
           "enabled": true
         },
         "opencode": {
-          "enabled": true,
-          "dbPath": "~/.local/share/opencode/opencode.db"
+          "enabled": true
         }
       },
       "refreshIntervalSec": 900,

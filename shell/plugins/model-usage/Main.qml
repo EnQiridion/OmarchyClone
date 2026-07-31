@@ -35,7 +35,7 @@ Item {
 
   property var providers: [claudeProvider, codexProvider, opencodeProvider]
 
-  // A subscription earns a place in the bar and the panel by being switched on
+  // A provider earns a place in the bar and the panel by being switched on
   // in settings and having actually produced numbers — locally or on a synced
   // device. Presence on disk is not enough: a box that installed Codex and
   // never ran it would get a tab full of zeroes. With nothing to show, the
