@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "Omarchy",
   "license": "MIT",
-  "description": "Claude Code and Codex usage, limits, and pace in a native Omarchy bar panel.",
+  "description": "Claude Code, Codex, and OpenCode usage, limits, and pace in a native Omarchy bar panel.",
   "kinds": ["bar-widget"],
   "activation": "on-demand",
   "entryPoints": {
@@ -27,6 +27,10 @@
         },
         "codex": {
           "enabled": true
+        },
+        "opencode": {
+          "enabled": true,
+          "dbPath": "~/.local/share/opencode/opencode.db"
         }
       },
       "refreshIntervalSec": 900,

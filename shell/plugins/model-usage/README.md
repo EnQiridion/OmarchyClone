@@ -27,8 +27,8 @@ rather than sitting there with nothing to say. A CLI installed mid-session
 shows up at the next refresh, so nothing polls the disk waiting for it.
 
 That self-hiding is why the widget ships in the default bar layout: a machine
-that has never run Claude Code or Codex draws nothing, and the icon arrives on
-its own the first time a scan finds usage. Drop it with
+that has never run Claude Code, Codex, or OpenCode draws nothing, and the icon
+arrives on its own the first time a scan finds usage. Drop it with
 `omarchy plugin disable omarchy.model-usage`.
 
 ## Providers
@@ -37,9 +37,12 @@ its own the first time a scan finds usage. Drop it with
 |---|---|---|
 | `claude` | Anthropic's OAuth usage endpoint (5-hour session + 7-day weekly) | `~/.claude/projects` scanned by `scripts/claude_usage_scanner.py`, plus `stats-cache.json` and `history.jsonl` |
 | `codex` | `scripts/codex_usage_scanner.py` reading the Codex CLI state | the same scanner |
+| `opencode` | none (local stats only) | `scripts/opencode_usage_scanner.py` reading `~/.local/share/opencode/opencode.db` session aggregates |
 
 Claude limits need a signed-in CLI; without credentials the panel says so and
-falls back to local stats only.
+falls back to local stats only. OpenCode has no subscription rate-limit
+endpoint in the local store, so the panel shows day/week/model token totals
+without meters.
 
 ## Interactions
 
@@ -81,18 +84,27 @@ omarchy bar set omarchy.model-usage providers '{
     "credentialsPath": "~/.claude/.credentials.json",
     "projectsPath": "~/.claude/projects"
   },
-  "codex": { "enabled": false }
+  "codex": { "enabled": false },
+  "opencode": {
+    "enabled": true,
+    "dbPath": "~/.local/share/opencode/opencode.db"
+  }
 }' --json
 ```
 
-`enabled` defaults to `true` for both; set it to `false` to hide a
-subscription that is installed. The paths above are the defaults.
+`enabled` defaults to `true` for every built-in provider; set it to `false` to
+hide a subscription that is installed. The paths above are the defaults.
 
 With `syncMode` on, every `*.json` snapshot in `syncDir` is merged, so today,
 the last 7 days, and the all-time totals cover every machine you code on —
 active days are unioned by date rather than summed. Rate limits stay
 per-account and are never merged.
 
-One caveat on "all-time": the Codex scanner only reads native session files
-touched in the last 30 days, so Codex totals and its day count cover that
-window. Claude's cover every transcript still on disk.
+Caveats on "all-time":
+
+- Codex only reads native session files touched in the last 30 days, so its
+  totals and day count cover that window.
+- Claude covers every transcript still on disk.
+- OpenCode reads session-level aggregates from `opencode.db` (not per-turn
+  message rows), so a multi-day session lands on its last-updated day and
+  prompt counts equal sessions with recorded usage.

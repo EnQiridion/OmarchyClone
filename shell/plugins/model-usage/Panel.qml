@@ -243,12 +243,16 @@ Panel {
       return colorLuminance(surfaceColor || Color.background) >= 0.5
         ? Qt.resolvedUrl("assets/codex-light.svg")
         : Qt.resolvedUrl("assets/codex.svg")
+    if (p.providerId === "opencode")
+      return colorLuminance(surfaceColor || Color.background) >= 0.5
+        ? Qt.resolvedUrl("assets/opencode-light.svg")
+        : Qt.resolvedUrl("assets/opencode.svg")
     return ""
   }
 
   // Nothing to report, nothing in the bar: Bar.qml collapses a slot whose item
   // is invisible, so the icon appears the moment the first scan finds usage and
-  // stays away entirely on a machine that has never run either CLI.
+  // stays away entirely on a machine that has never run a supported CLI.
   visible: providers.length > 0
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight

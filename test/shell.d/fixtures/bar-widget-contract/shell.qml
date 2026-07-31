@@ -99,6 +99,10 @@ ShellRoot {
       var lightIcon = String(item.iconSourceForProvider({ providerId: "codex" }, Qt.color("#ffffff")))
       root.assertTrue(darkIcon.indexOf("codex.svg") >= 0 && darkIcon.indexOf("codex-light.svg") < 0, entry.id + " uses the dark-theme Codex icon on dark surfaces")
       root.assertTrue(lightIcon.indexOf("codex-light.svg") >= 0, entry.id + " uses the light-theme Codex icon on light surfaces")
+      var openDark = String(item.iconSourceForProvider({ providerId: "opencode" }, Qt.color("#1a1b26")))
+      var openLight = String(item.iconSourceForProvider({ providerId: "opencode" }, Qt.color("#ffffff")))
+      root.assertTrue(openDark.indexOf("opencode.svg") >= 0 && openDark.indexOf("opencode-light.svg") < 0, entry.id + " uses the dark-theme OpenCode icon on dark surfaces")
+      root.assertTrue(openLight.indexOf("opencode-light.svg") >= 0, entry.id + " uses the light-theme OpenCode icon on light surfaces")
     }
 
     safeCall(item, "refresh", entry)
