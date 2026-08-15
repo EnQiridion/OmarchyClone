@@ -90,7 +90,11 @@ fi
 # Create the pamu2fcfg file
 if [[ ! -f /etc/fido2/fido2 ]]; then
   device=$(fido2-token -L | head -1 | cut -d: -f1)
-  device_info=$(fido2-token -I "$device")
+
+  if ! device_info=$(fido2-token -I "$device"); then
+    echo -e "\e[31m\nCouldn't read the FIDO2 key's capabilities. Replug it and try again.\e[0m"
+    exit 1
+  fi
 
   if ! set_registration_flags "$device_info"; then
     echo -e "\e[31m\nThis key always requires user verification, but has no PIN set.\e[0m"
