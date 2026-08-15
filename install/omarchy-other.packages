@@ -63,6 +63,7 @@ linux-firmware-marvell
 
 # Dell laptop support packages
 dell-xps-touchpad-haptics
+dell-xps13-sidecar-amps
 
 # T2 MacBook support packages
 apple-bcm-firmware

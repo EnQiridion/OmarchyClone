@@ -8,4 +8,5 @@ run_logged $OMARCHY_INSTALL/packaging/npm.sh
 run_logged $OMARCHY_INSTALL/packaging/asus-rog.sh
 run_logged $OMARCHY_INSTALL/packaging/framework16.sh
 run_logged $OMARCHY_INSTALL/packaging/dell-xps-touchpad-haptics.sh
+run_logged $OMARCHY_INSTALL/packaging/dell-xps13-sidecar-amps.sh
 run_logged $OMARCHY_INSTALL/packaging/surface.sh
