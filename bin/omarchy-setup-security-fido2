@@ -107,9 +107,13 @@ if [[ ! -f /etc/fido2/fido2 ]]; then
   fi
 
   if pamu2fcfg "${REGISTRATION_FLAGS[@]}" >/tmp/fido2; then
-    sudo mv /tmp/fido2 /etc/fido2/fido2
+    # install(1) applies ownership as it copies; `sudo mv` would preserve the
+    # invoking user's.
+    sudo install -o root -g root -m 0644 /tmp/fido2 /etc/fido2/fido2
+    rm -f /tmp/fido2
     echo -e "\e[32mFIDO2 device registered successfully!\e[0m"
   else
+    rm -f /tmp/fido2
     echo -e "\e[31m\nFIDO2 registration failed. Please try again.\e[0m"
     exit 1
   fi
