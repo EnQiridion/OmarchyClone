@@ -20,10 +20,12 @@ cat >"$stub_bin/hyprctl" <<'SH'
 #!/bin/bash
 
 if [[ $1 == "monitors" && $2 == "all" && $3 == "-j" ]]; then
+  # hyprctl reports the make/model/serial short form as the description.
+  monitor='"name":"eDP-1","description":"Samsung Display Corp. ATNA60HR07-0 0x00000001"'
   if [[ ${OMARCHY_TEST_INTERNAL_DISABLED:-false} == "true" ]]; then
-    printf '[{"name":"eDP-1","disabled":true,"scale":null}]'
+    printf '[{%s,"disabled":true,"scale":null}]' "$monitor"
   else
-    printf '[{"name":"eDP-1","disabled":false,"scale":%s}]' "${OMARCHY_TEST_INTERNAL_SCALE:-2}"
+    printf '[{%s,"disabled":false,"scale":%s}]' "$monitor" "${OMARCHY_TEST_INTERNAL_SCALE:-2}"
   fi
 elif [[ $1 == "eval" ]]; then
   printf '%s\n' "$2" >>"$OMARCHY_TEST_HYPRCTL_EVAL_LOG"
@@ -197,6 +199,112 @@ hl.monitor({ output = "eDP-1"; position = "0x0"; scale = 1.25; transform = 1 })
 LUA
 }
 
+# A rule keyed by description rather than by connector. Hyprland resolves it
+# against the panel's description, so the rule is the internal panel's own and
+# the catch-all below it does not apply.
+write_internal_monitor_desc_config() {
+  cat >"$monitor_lua" <<'LUA'
+hl.monitor({ output = "desc:Samsung Display Corp. ATNA60HR07-0", mode = "preferred", position = "0x0", scale = 1.25 })
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
+LUA
+}
+
+# A description Hyprland matches by its beginning, the shortened form users
+# write when they leave the model number off.
+write_internal_monitor_desc_prefix_config() {
+  cat >"$monitor_lua" <<'LUA'
+hl.monitor({ output = "desc:Samsung Display Corp.", mode = "preferred", position = "0x0", scale = 1.25 })
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
+LUA
+}
+
+# The full description down to the serial, exactly as hyprctl prints it.
+write_internal_monitor_desc_serial_config() {
+  cat >"$monitor_lua" <<'LUA'
+hl.monitor({ output = "desc:Samsung Display Corp. ATNA60HR07-0 0x00000001", mode = "preferred", position = "0x0", scale = 1.25 })
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
+LUA
+}
+
+# Both a description and a connector name for the same panel. Hyprland reads its
+# rules backwards, so the connector rule below wins.
+write_internal_monitor_desc_then_name_config() {
+  cat >"$monitor_lua" <<'LUA'
+hl.monitor({ output = "desc:Samsung Display Corp.", mode = "preferred", position = "auto", scale = 1 })
+hl.monitor({ output = "eDP-1", mode = "preferred", position = "0x0", scale = 1.25 })
+LUA
+}
+
+# A description that belongs to another monitor entirely. It must not stand in
+# for the internal panel, which then takes its scale from the catch-all.
+write_other_monitor_desc_config() {
+  cat >"$monitor_lua" <<'LUA'
+hl.monitor({ output = "desc:AOC CU34V5C 1UJQ2HA000683", mode = "preferred", position = "0x0", scale = 1 })
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1.25 })
+LUA
+}
+
+# A rule commented out across several lines is no rule at all, even though its
+# lines carry no comment marker of their own.
+write_block_commented_rule_config() {
+  cat >"$monitor_lua" <<'LUA'
+--[[
+hl.monitor({
+  output = "eDP-1",
+  mode = "preferred",
+  position = "0x0",
+  scale = 3,
+})
+]]
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1.25 })
+LUA
+}
+
+# Two rules for the same output. Hyprland replaces the earlier with the later,
+# so the later one's keys are the rule, and a key it dropped stays dropped.
+write_repeated_internal_monitor_config() {
+  cat >"$monitor_lua" <<'LUA'
+hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 3 })
+hl.monitor({ output = "eDP-1", mode = "preferred", position = "0x0", scale = 1.25 })
+LUA
+}
+
+write_repeated_scaleless_internal_monitor_config() {
+  cat >"$monitor_lua" <<'LUA'
+hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", scale = 3 })
+hl.monitor({ output = "eDP-1", mode = "preferred", position = "auto", transform = 1 })
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1.25 })
+LUA
+}
+
+# One rule spread over several lines, which is both valid Lua and what a
+# formatter produces on its own once a rule outgrows its column limit.
+write_multiline_internal_monitor_config() {
+  cat >"$monitor_lua" <<'LUA'
+hl.monitor({
+  output = "eDP-1",
+  mode = "preferred",
+  position = "0x0",
+  scale = 1.25,
+})
+LUA
+}
+
+# The same, for a catch-all rule that reaches its scale through a local. A
+# missed catch-all falls all the way past the omarchy_monitor_scale knob, so the
+# local is named something else to keep that fallback from covering the miss.
+write_multiline_catch_all_config() {
+  cat >"$monitor_lua" <<'LUA'
+local monitor_scale = 1.25
+hl.monitor({
+  output = "",
+  mode = "preferred",
+  position = "0x0",
+  scale = monitor_scale,
+})
+LUA
+}
+
 remember_scale() {
   mkdir -p "$state_dir"
   printf '%s\n' "$1" >"$scale_state"
@@ -353,3 +461,90 @@ for config in nested_table semicolon block_comment; do
   grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery reads the scale out of a ${config//_/ } rule"
   pass "clamshell recovery reads a ${config//_/ } rule"
 done
+
+# A rule the internal panel owns by description is still the rule it owns, so
+# neither the catch-all nor the remembered scale gets a say.
+write_internal_monitor_desc_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'position = "0x0"' "$eval_log" >/dev/null || fail "clamshell recovery reads the position out of a desc rule"
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery reads the scale out of a desc rule"
+pass "clamshell recovery reads a desc rule for the internal panel"
+
+write_internal_monitor_desc_prefix_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery matches a shortened description"
+pass "clamshell recovery matches a shortened description"
+
+write_internal_monitor_desc_serial_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery matches the make, model and serial description"
+pass "clamshell recovery matches the make, model and serial description"
+
+# The rule that applies is the last one that matches, not the first.
+write_internal_monitor_desc_then_name_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'position = "0x0"' "$eval_log" >/dev/null || fail "clamshell recovery prefers the last rule matching the internal panel"
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery prefers the scale of the last matching rule"
+pass "clamshell recovery prefers the last rule matching the internal panel"
+
+# A description that names another monitor is not the internal panel's rule.
+write_other_monitor_desc_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery takes the catch-all scale when a desc rule names another monitor"
+! grep -F 'position = "0x0"' "$eval_log" >/dev/null || fail "clamshell recovery does not read another monitor's rule"
+pass "clamshell recovery ignores a desc rule for another monitor"
+
+# A rule split across lines is one rule, not none. Missing it drops through both
+# the internal rule and the catch-all to a scale nobody configured.
+write_multiline_internal_monitor_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'position = "0x0"' "$eval_log" >/dev/null || fail "clamshell recovery reads the position out of a multiline rule"
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery reads the scale out of a multiline rule"
+pass "clamshell recovery reads a multiline internal rule"
+
+write_multiline_catch_all_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery reads the scale out of a multiline catch-all rule"
+pass "clamshell recovery reads a multiline catch-all rule"
+
+# A rule inside a multiline block comment must not be folded into a live one.
+write_block_commented_rule_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery takes the catch-all scale over a block-commented rule"
+! grep -F 'scale = 3' "$eval_log" >/dev/null || fail "clamshell recovery does not read a rule out of a block comment"
+pass "clamshell recovery does not read a rule out of a block comment"
+
+# When the same output is ruled twice, the later rule replaces the earlier one.
+write_repeated_internal_monitor_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'position = "0x0"' "$eval_log" >/dev/null || fail "clamshell recovery reads the position of the replacing rule"
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery reads the scale of the replacing rule"
+pass "clamshell recovery lets a repeated rule replace the earlier one"
+
+# The replacement is wholesale: a scale only the replaced rule carried is gone,
+# so the catch-all supplies one, as it does for any scaleless internal rule.
+write_repeated_scaleless_internal_monitor_config
+remember_scale 1.75
+: >"$eval_log"
+OMARCHY_TEST_INTERNAL_DISABLED=true run_clamshell
+grep -F 'scale = 1.25' "$eval_log" >/dev/null || fail "clamshell recovery takes the catch-all scale when the replacing rule drops it"
+! grep -F 'scale = 3' "$eval_log" >/dev/null || fail "clamshell recovery does not keep a scale from a replaced rule"
+pass "clamshell recovery does not keep a scale from a replaced rule"

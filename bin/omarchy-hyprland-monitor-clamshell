@@ -58,32 +58,139 @@ lua_scalar() {
   printf '%s\n' "${resolved:-$value}"
 }
 
+# A rule the user spread over several lines is still one rule, so its table is
+# folded back onto the line it opened on, and a comment spread over several
+# lines is still a comment, so everything from --[[ to ]] is cut before any
+# folding. Parens inside a quoted string are text rather than structure, so
+# they are dropped before the call is measured.
+join_monitor_rules() {
+  awk '
+    function strip_comments(line,   out, at) {
+      out = ""
+      while (1) {
+        if (in_block) {
+          at = index(line, "]]")
+          if (at == 0) return out
+          line = substr(line, at + 2)
+          in_block = 0
+        } else {
+          at = index(line, "--")
+          if (at == 0) return out line
+          out = out substr(line, 1, at - 1)
+          if (substr(line, at, 4) == "--[[") {
+            line = substr(line, at + 4)
+            in_block = 1
+          } else {
+            return out
+          }
+        }
+      }
+    }
+
+    function depth_of(line,   stripped) {
+      stripped = line
+      gsub(/"[^"]*"/, "", stripped)
+      return gsub(/\(/, "(", stripped) - gsub(/\)/, ")", stripped)
+    }
+
+    { $0 = strip_comments($0) }
+
+    buffer != "" {
+      buffer = buffer " " $0
+      depth += depth_of($0)
+      if (depth <= 0) {
+        print buffer
+        buffer = ""
+        depth = 0
+      }
+      next
+    }
+
+    /hl\.monitor\(/ && depth_of($0) > 0 {
+      buffer = $0
+      depth = depth_of($0)
+      next
+    }
+
+    { print }
+
+    END { if (buffer != "") print buffer }
+  '
+}
+
 # The config with its comments cut away, so commented-out text can pose neither
 # as a rule nor as one of its keys.
 monitor_rules() {
   [[ -f $MONITOR_LUA ]] || return 0
 
-  sed -E -e 's/--\[\[[^]]*\]\]//g' -e 's/--.*$//' "$MONITOR_LUA"
+  join_monitor_rules <"$MONITOR_LUA"
 }
 
+# An output name is matched literally, so the punctuation a description carries
+# stands for itself rather than for a regex operator.
 monitor_rule_regex() {
-  printf '^[[:space:]]*hl\\.monitor\\(\\{.*output[[:space:]]*=[[:space:]]*"%s"' "$1"
+  printf '^[[:space:]]*hl\\.monitor\\(\\{.*output[[:space:]]*=[[:space:]]*"%s"' "$(sed -E 's#[][(){}.*+?^$|/\]#\\&#g' <<<"$1")"
+}
+
+monitor_rule_outputs() {
+  monitor_rules | sed -nE 's/^[[:space:]]*hl\.monitor\(\{.*output[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p'
+}
+
+# The description a desc: name is matched against. hyprctl reports the
+# make/model/serial short form, which is also what its own output shows a user
+# copying a description; the raw EDID string Hyprland additionally accepts is
+# not exposed over IPC, so a name only that form would match stays unresolved.
+internal_monitor_description() {
+  [[ -n $INTERNAL ]] || return 0
+
+  hyprctl monitors all -j | jq -r --arg internal "$INTERNAL" '.[] | select(.name == $internal) | .description // ""' | head -1
+}
+
+# Which name addresses the internal panel is Hyprland's own question: a connector
+# name stands for that connector, and a desc: name for every monitor whose
+# description begins with it. Asked in those terms, a config keyed by description
+# is read as the panel's own rule rather than passed over for the catch-all.
+# Hyprland walks its rules backwards, so the last one that matches is the one
+# that applies.
+internal_monitor_output() {
+  local output match="" description wanted
+
+  [[ -n $INTERNAL ]] || return 0
+
+  while read -r output; do
+    if [[ $output == "$INTERNAL" ]]; then
+      match="$output"
+      continue
+    fi
+
+    [[ $output == desc:* ]] || continue
+    [[ -n ${description+set} ]] || description=$(internal_monitor_description)
+    read -r wanted <<<"${output#desc:}"
+    [[ -n $wanted && -n $description && $description == "$wanted"* ]] || continue
+
+    match="$output"
+  done < <(monitor_rule_outputs)
+
+  printf '%s\n' "$match"
 }
 
 # A key is preceded by a table separator, so a longer key cannot stand in for it,
 # and its value is the whole of what sits between the `=` and the next separator.
-# Anything else is an expression this cannot evaluate.
+# Anything else is an expression this cannot evaluate. A rule that repeats an
+# earlier rule's output replaces it outright, as it does in Hyprland, so only
+# the last such rule is read and a key the replacement dropped stays dropped.
 configured_monitor_value() {
-  local output="$1" key="$2" value
+  local output="$1" key="$2" rule value
 
-  value=$(monitor_rules | sed -nE '/'"$(monitor_rule_regex "$output")"'/s/.*[{,;[:space:]]'"$key"'[[:space:]]*=[[:space:]]*("[^"]*"|[^,;}[:space:]]+)[[:space:]]*([,;}].*)?$/\1/p' | head -1)
+  rule=$(monitor_rules | sed -nE '/'"$(monitor_rule_regex "$output")"'/p' | tail -1)
+  value=$(sed -nE 's/.*[{,;[:space:]]'"$key"'[[:space:]]*=[[:space:]]*("[^"]*"|[^,;}[:space:]]+)[[:space:]]*([,;}].*)?$/\1/p' <<<"$rule")
   lua_scalar "$value"
 }
 
 configured_internal_monitor_value() {
-  [[ -n $INTERNAL ]] || return 0
+  [[ -n $INTERNAL_OUTPUT ]] || return 0
 
-  configured_monitor_value "$INTERNAL" "$1"
+  configured_monitor_value "$INTERNAL_OUTPUT" "$1"
 }
 
 configured_monitor_scale() {
@@ -211,6 +318,8 @@ disable_internal() {
     hyprctl reload >/dev/null 2>&1 || true
   fi
 }
+
+INTERNAL_OUTPUT=$(internal_monitor_output)
 
 omarchy-hyprland-monitor-internal recover >/dev/null 2>&1 || true
 omarchy-hyprland-monitor-internal-mirror recover >/dev/null 2>&1 || true
