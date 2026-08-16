@@ -84,6 +84,27 @@ ShellRoot {
 
           view.fingerprintConfigured = false
           root.assertTrue(view.fingerprintReserve === 0, "no space is reserved when no sensor is configured")
+
+          // An unreachable sensor must announce itself instead of silently
+          // inviting touches that can never unlock.
+          view.fingerprintConfigured = true
+          var notice = findByObjectName(view, "fingerprintUnavailableNotice")
+          root.assertTrue(notice !== null, "unavailable notice exists in the lock view")
+
+          if (notice) {
+            var workingGlyph = indicator.text
+            root.assertTrue(!notice.visible, "notice stays hidden while the sensor works")
+
+            view.fingerprintUnavailable = true
+            root.assertTrue(notice.visible, "notice appears when the sensor is unavailable")
+            root.assertTrue(indicator.visible, "icon stays visible when the sensor is unavailable")
+            root.assertTrue(indicator.text !== workingGlyph, "icon crosses out when the sensor is unavailable")
+            root.assertTrue(view.fingerprintReserve > 0, "space stays reserved for the crossed-out icon")
+
+            view.fingerprintUnavailable = false
+            root.assertTrue(!notice.visible, "notice clears when the sensor recovers")
+            root.assertTrue(indicator.text === workingGlyph, "icon restores when the sensor recovers")
+          }
         }
 
         view.destroy()

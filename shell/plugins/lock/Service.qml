@@ -40,6 +40,10 @@ Item {
 
   readonly property bool locked: lockRequested || sessionLock.locked || sessionLock.secure
   readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating
+  // Three consecutive device errors is past any transient claim conflict but
+  // still lands within seconds of a wake, so the notice appears quickly. The
+  // streak resets the moment a verify prompt proves the device came back.
+  readonly property bool fingerprintUnavailable: fingerprintConfigured && fingerprintErrorStreak >= 3
 
   function realScreenCount() {
     var screens = Quickshell.screens || []
@@ -315,6 +319,7 @@ Item {
         backgroundPath: root.backgroundPath
         backgroundVersion: root.backgroundVersion
         fingerprintConfigured: root.fingerprintConfigured
+        fingerprintUnavailable: root.fingerprintUnavailable
         authenticatingPassword: root.authenticatingPassword
         failureMessage: root.failureMessage
         failedAttempts: root.failedAttempts
@@ -345,6 +350,7 @@ Item {
       backgroundPath: root.backgroundPath
       backgroundVersion: root.backgroundVersion
       fingerprintConfigured: root.fingerprintConfigured
+      fingerprintUnavailable: root.fingerprintUnavailable
       authenticatingPassword: false
       failureMessage: ""
       failedAttempts: 0
@@ -601,6 +607,7 @@ Item {
         realScreens: root.realScreenCount(),
         passwordPam: root.passwordPamConfigured,
         fingerprint: root.fingerprintConfigured,
+        fingerprintUnavailable: root.fingerprintUnavailable,
         sleepPending: root.sleepPending,
         authenticating: root.authenticating,
         lastEvent: root.lastEvent,
