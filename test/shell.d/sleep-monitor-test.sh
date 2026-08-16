@@ -104,3 +104,41 @@ if kill -0 "$producer_pid" 2>/dev/null; then
   fail "sleep monitor cleans up its producer when terminated" "producer still running: $producer_pid"
 fi
 pass "sleep monitor cleans up its producer when terminated"
+
+# The instance restarted across a suspend sees the resume edge first, and must
+# relay it to the shell before going back to waiting for the next sleep event.
+cat >"$mock_bin/dbus-monitor" <<'SH'
+#!/bin/bash
+
+echo "$$" >"$PRODUCER_PID_FILE"
+printf '   boolean false\n'
+printf '   boolean true\n'
+exec sleep 30
+SH
+
+cat >"$mock_bin/omarchy-shell" <<'SH'
+#!/bin/bash
+
+printf 'shell %s\n' "$*" >>"$SHELL_LOG"
+SH
+
+chmod +x "$mock_bin/dbus-monitor" "$mock_bin/omarchy-shell"
+
+shell_log="$tmpdir/shell-log"
+: >"$shell_log"
+: >"$lock_log"
+
+OMARCHY_PATH="$mock_omarchy" \
+  PATH="$mock_bin:$PATH" \
+  PRODUCER_PID_FILE="$producer_pid_file" \
+  LOCK_LOG="$lock_log" \
+  SHELL_LOG="$shell_log" \
+  "$sleep_monitor"
+
+[[ $(<"$shell_log") == "shell -q lock resumedFromSleep" ]] ||
+  fail "sleep monitor relays the resume edge to the shell" "shell calls: $(<"$shell_log")"
+pass "sleep monitor relays the resume edge to the shell"
+
+[[ $(<"$lock_log") == "locked" ]] ||
+  fail "sleep monitor still locks after relaying a resume" "lock log: $(<"$lock_log")"
+pass "sleep monitor still locks after relaying a resume"

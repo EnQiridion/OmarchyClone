@@ -74,6 +74,15 @@ request_lock() {
   esac
 }
 
+# A fingerprint verify must not be in flight when fprintd suspends the sensor:
+# the interrupted claim can wedge until fprintd exits, blocking fingerprint
+# auth after resume. Told the suspend is coming, the shell parks fingerprint
+# auth until it detects the resume. Best-effort: a missed announcement only
+# costs the shell its fast path, not the lock.
+announce_sleep() {
+  lock_ipc "$status_timeout_ms" lock prepareForSleep >/dev/null 2>&1 || true
+}
+
 # secure: done. locking: the shell has the request and is working on it, so
 # leave it alone. Anything else, unreadable replies included, means ask again.
 lock_state() {
@@ -107,6 +116,7 @@ report_unsecured() {
 # Request the lock before touching monitor state, so a stuck Hyprland IPC call
 # cannot consume the window before Quickshell has begun securing the session.
 request_lock
+announce_sleep
 sync_clamshell
 
 # The trailing sleep can overshoot the deadline by one interval, which is well

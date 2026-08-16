@@ -13,6 +13,14 @@ consume_sleep_events() {
       "$sleep_lock"
       return 0
     fi
+
+    # The monitor exits after each suspend, so its restarted instance is the
+    # one that sees the resume edge. Relaying it lets the shell restart
+    # fingerprint auth immediately instead of waiting on its resume probe.
+    if [[ $line == *"boolean false"* ]]; then
+      timeout --kill-after=0.1s 1s \
+        omarchy-shell -q lock resumedFromSleep >/dev/null || true
+    fi
   done
 }
 

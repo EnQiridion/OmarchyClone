@@ -95,7 +95,11 @@ pass "sleep lock succeeds once the session reports secure"
   fail "sleep lock requests the session lock first" "first call: ${calls[0]}"
 pass "sleep lock requests the session lock first"
 
-[[ ${calls[1]} == "clamshell" && ${calls[2]} == "shell lock status" ]] ||
+[[ ${calls[1]} == "shell lock prepareForSleep" ]] ||
+  fail "sleep lock parks fingerprint auth before the suspend window" "second call: ${calls[1]}"
+pass "sleep lock parks fingerprint auth before the suspend window"
+
+[[ ${calls[2]} == "clamshell" && ${calls[3]} == "shell lock status" ]] ||
   fail "sleep lock checks security after clamshell reconciliation"
 pass "sleep lock checks security after clamshell reconciliation"
 
