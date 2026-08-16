@@ -30,6 +30,20 @@ function layoutHasWidget(layout, id) {
   return false
 }
 
+// Monochrome icons ship a single flat fill the host is meant to recolor to its
+// foreground; rendered as-is they come out at whatever shade the author picked,
+// which on a dark bar can be almost invisible.
+//
+// freedesktop spells this "-symbolic", but the older "_mono" convention is still
+// in use — Steam publishes "steam_tray_mono" from its own IconThemePath, and it
+// renders as mid-grey against the bar foreground because nothing tints it.
+function iconIsMonochrome(icon) {
+  var name = String(icon || "").split("?")[0]
+  return name.slice(-9) === "-symbolic"
+    || name.slice(-5) === "_mono"
+    || name.slice(-5) === "-mono"
+}
+
 // LocalSend's item shows no state, offers only Open and Quit, and its primary
 // click is a no-op, so Share > Receive is the whole surface. Hiding it by hand
 // doesn't stick either: LocalSend picks a fresh tray id every launch.
@@ -42,6 +56,7 @@ if (typeof module !== "undefined") {
   module.exports = {
     itemNamed: itemNamed,
     entryId: entryId,
+    iconIsMonochrome: iconIsMonochrome,
     layoutHasWidget: layoutHasWidget,
     ownedByOmarchy: ownedByOmarchy
   }

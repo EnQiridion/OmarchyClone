@@ -140,12 +140,11 @@ BarWidget {
     return String(icon || "")
   }
 
-  // Symbolic icons ship a fixed fill (often near-white) that the host is meant
-  // to recolor to its foreground; detect them by the freedesktop "-symbolic"
-  // name suffix so they can be tinted instead of rendered as-is.
-  function iconIsSymbolic(icon) {
-    var name = String(icon || "").split("?")[0]
-    return name.slice(-9) === "-symbolic"
+  // Monochrome icons ship a fixed fill that the host is meant to recolor to its
+  // foreground; detect them by name suffix so they can be tinted instead of
+  // rendered as-is. Lives in TrayModel so it is covered by the shell tests.
+  function iconIsMonochrome(icon) {
+    return TrayModel.iconIsMonochrome(icon)
   }
 
   function trayTooltip(item) {
@@ -760,13 +759,13 @@ BarWidget {
     }
   }
 
-  // Renders a tray icon, recoloring symbolic icons to the bar foreground so
-  // they stay visible on any theme (a raw symbolic icon keeps its baked-in
+  // Renders a tray icon, recoloring monochrome icons to the bar foreground so
+  // they stay visible on any theme (a raw monochrome icon keeps its baked-in
   // fill and disappears against a matching background).
   component TrayIcon: Item {
     id: trayIconRoot
     required property var icon
-    readonly property bool symbolic: root.iconIsSymbolic(icon)
+    readonly property bool symbolic: root.iconIsMonochrome(icon)
 
     Image {
       id: trayIconImage
