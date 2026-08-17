@@ -23,6 +23,14 @@ Item {
   property bool passwordPamConfigured: false
   property bool fingerprintConfigured: false
   property bool previewVisible: false
+  property int fingerprintErrorStreak: 0
+  property bool fingerprintAttemptErrored: false
+  property double fingerprintAttemptStartedAt: 0
+  property double fingerprintNudgedAt: 0
+  readonly property int fingerprintRetryBaseMs: 250
+  readonly property int fingerprintRetryMaxMs: 30000
+  readonly property int fingerprintFastErrorMs: 2000
+  readonly property int fingerprintNudgeCooldownMs: 2000
   property string enteredPassword: ""
   property string pendingPassword: ""
   property string failureMessage: ""
@@ -120,6 +128,9 @@ Item {
     failedAttempts = 0
     authenticatingPassword = false
     fingerprintAuthenticating = false
+    fingerprintErrorStreak = 0
+    fingerprintAttemptErrored = false
+    fingerprintNudgedAt = 0
     fingerprintRetryTimer.stop()
     if (passwordPam.active) passwordPam.abort()
     if (fingerprintPam.active) fingerprintPam.abort()
@@ -167,6 +178,23 @@ Item {
   function runWake() {
     if (!wakeProcess.running) wakeProcess.running = true
     if (lockRequested) armBlankTimer()
+    nudgeFingerprint()
+  }
+
+  // Backing off is right while nobody is there, but it leaves the reader
+  // unarmed for up to the ceiling, so someone who walks up and swipes gets
+  // nothing. Any sign of the user is a reason to try again now. The streak
+  // survives, so a still-wedged reader keeps its long gaps, and the cooldown
+  // stops a moving cursor from spinning the loop back up.
+  function nudgeFingerprint() {
+    if (!lockRequested || !fingerprintConfigured) return
+    if (fingerprintAuthenticating || fingerprintPam.active) return
+    if (!fingerprintRetryTimer.running) return
+    if (Date.now() - fingerprintNudgedAt < fingerprintNudgeCooldownMs) return
+
+    fingerprintNudgedAt = Date.now()
+    fingerprintRetryTimer.stop()
+    startFingerprint()
   }
 
   function runBlank() {
@@ -211,9 +239,43 @@ Item {
     if (fingerprintPam.active || fingerprintAuthenticating) return
 
     fingerprintAuthenticating = true
+    fingerprintAttemptErrored = false
+    fingerprintAttemptStartedAt = Date.now()
     if (!fingerprintPam.start()) {
       fingerprintAuthenticating = false
     }
+  }
+
+  function fingerprintRetryDelay(streak) {
+    if (streak <= 0) return fingerprintRetryBaseMs
+    return Math.min(fingerprintRetryBaseMs * Math.pow(2, streak - 1), fingerprintRetryMaxMs)
+  }
+
+  // A device error (fprintd down, reader thermally throttled) returns instantly
+  // and keeps returning instantly, so retrying at the base interval spins as
+  // fast as PAM sessions can be created and never lets the reader recover.
+  // Back those off. A swipe that timed out reports the same PAM code but only
+  // after the full wait, so elapsed time is what separates the two -- backing
+  // off on a timeout would leave the reader unarmed when the user does swipe.
+  // A failed attempt raises both error and completed, so the device error has
+  // to win the attempt no matter which signal arrives first.
+  function scheduleFingerprintRetry(isDeviceError) {
+    if (!lockRequested || !fingerprintConfigured) return
+
+    var fast = Date.now() - fingerprintAttemptStartedAt < fingerprintFastErrorMs
+
+    if (isDeviceError && fast) {
+      if (fingerprintAttemptErrored) return
+      fingerprintAttemptErrored = true
+      fingerprintErrorStreak += 1
+    } else if (fingerprintAttemptErrored) {
+      return
+    } else {
+      fingerprintErrorStreak = 0
+    }
+
+    fingerprintRetryTimer.interval = fingerprintRetryDelay(fingerprintErrorStreak)
+    fingerprintRetryTimer.restart()
   }
 
   function handleFingerprintFinished(result) {
@@ -221,9 +283,11 @@ Item {
 
     if (!lockRequested) return
     if (result === PamResult.Success) {
+      fingerprintErrorStreak = 0
+      fingerprintAttemptErrored = false
       finishUnlock()
     } else if (fingerprintConfigured) {
-      fingerprintRetryTimer.restart()
+      scheduleFingerprintRetry(false)
     }
   }
 
@@ -349,13 +413,13 @@ Item {
 
     onError: function(error) {
       root.fingerprintAuthenticating = false
-      if (root.lockRequested && root.fingerprintConfigured) fingerprintRetryTimer.restart()
+      root.scheduleFingerprintRetry(true)
     }
   }
 
   Timer {
     id: fingerprintRetryTimer
-    interval: 250
+    interval: root.fingerprintRetryBaseMs
     repeat: false
     onTriggered: root.startFingerprint()
   }
