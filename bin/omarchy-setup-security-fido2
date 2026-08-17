@@ -15,6 +15,44 @@ check_fido2_hardware() {
   return 0
 }
 
+# CTAP options come back as one comma-separated line where a leading "no" means
+# present-and-false, so clientPin means a PIN is set while noclientPin means the
+# key supports one but none is configured.
+fido2_option() {
+  local name=$1 info=$2 option
+
+  while IFS= read -r option; do
+    if [[ $option == "$name" ]]; then
+      echo "true"
+      return
+    fi
+    if [[ $option == "no$name" ]]; then
+      echo "false"
+      return
+    fi
+  done < <(sed -n 's/^options:[[:space:]]*//p' <<<"$info" | tr ',' '\n' | tr -d ' ')
+
+  echo "absent"
+}
+
+# A key enforcing alwaysUv refuses every assertion that does not carry user
+# verification, so a presence-only credential can never authenticate with it.
+# Recorded per credential rather than as a pinverification= module argument,
+# which pam_u2f would apply to every key in the mapping file.
+set_registration_flags() {
+  local info=$1
+
+  REGISTRATION_FLAGS=()
+
+  if [[ $(fido2_option uv "$info") == "true" ]]; then
+    REGISTRATION_FLAGS=(-V)
+  elif [[ $(fido2_option clientPin "$info") == "true" ]]; then
+    REGISTRATION_FLAGS=(-N)
+  elif [[ $(fido2_option alwaysUv "$info") == "true" ]]; then
+    return 1
+  fi
+}
+
 setup_pam_config() {
   # Configure sudo
   if ! grep -q pam_u2f.so /etc/pam.d/sudo; then
@@ -51,14 +89,35 @@ fi
 
 # Create the pamu2fcfg file
 if [[ ! -f /etc/fido2/fido2 ]]; then
+  device=$(fido2-token -L | head -1 | cut -d: -f1)
+
+  if ! device_info=$(fido2-token -I "$device"); then
+    echo -e "\e[31m\nCouldn't read the FIDO2 key's capabilities. Replug it and try again.\e[0m"
+    exit 1
+  fi
+
+  if ! set_registration_flags "$device_info"; then
+    echo -e "\e[31m\nThis key always requires user verification, but has no PIN set.\e[0m"
+    echo "Set one with: fido2-token -S $device"
+    exit 1
+  fi
+
   sudo mkdir -p /etc/fido2
   echo -e "\e[32m\nLet's setup your device by confirming on the device now.\e[0m"
-  echo -e "Touch your FIDO2 key when it lights up...\n"
+  if [[ ${REGISTRATION_FLAGS[0]-} == "-N" ]]; then
+    echo -e "Enter your key's PIN when asked, then touch the key when it lights up...\n"
+  else
+    echo -e "Touch your FIDO2 key when it lights up...\n"
+  fi
 
-  if pamu2fcfg >/tmp/fido2; then
-    sudo mv /tmp/fido2 /etc/fido2/fido2
+  if pamu2fcfg "${REGISTRATION_FLAGS[@]}" >/tmp/fido2; then
+    # install(1) applies ownership as it copies; `sudo mv` would preserve the
+    # invoking user's.
+    sudo install -o root -g root -m 0644 /tmp/fido2 /etc/fido2/fido2
+    rm -f /tmp/fido2
     echo -e "\e[32mFIDO2 device registered successfully!\e[0m"
   else
+    rm -f /tmp/fido2
     echo -e "\e[31m\nFIDO2 registration failed. Please try again.\e[0m"
     exit 1
   fi
