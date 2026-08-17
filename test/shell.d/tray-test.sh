@@ -12,6 +12,14 @@ assert(tray.itemNamed({ title: 'Dropbox' }, 'dropbox'), 'tray matches item title
 assert(tray.itemNamed({ tooltipTitle: 'LocalSend' }, 'localsend'), 'tray matches item tooltips')
 assert(!tray.itemNamed({ id: 'nextcloud' }, 'dropbox'), 'tray ignores items named for something else')
 
+assert(tray.iconIsMonochrome('audio-volume-high-symbolic'), 'tray recolors -symbolic icons')
+assert(tray.iconIsMonochrome('steam_tray_mono'), 'tray recolors _mono icons')
+assert(tray.iconIsMonochrome('nm-signal-100-mono'), 'tray recolors -mono icons')
+assert(tray.iconIsMonochrome('steam_tray_mono?path=/home/u/.local/share/Steam/public'), 'tray ignores the path suffix when detecting monochrome icons')
+assert(!tray.iconIsMonochrome('teams-for-linux'), 'tray leaves full-color icons alone')
+assert(!tray.iconIsMonochrome('monochrome-photos'), 'tray only matches the mono suffix, not the word anywhere')
+assert(!tray.iconIsMonochrome(''), 'tray treats a missing icon as non-monochrome')
+
 const layout = {
   left: [{ id: 'omarchy.menu' }],
   center: [],

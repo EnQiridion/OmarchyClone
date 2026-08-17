@@ -20,6 +20,7 @@ BarWidget {
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property var pinnedIds: settings.pinned instanceof Array ? settings.pinned : []
   readonly property var hiddenIds: settings.hidden instanceof Array ? settings.hidden : []
+  readonly property var recoloredIds: settings.recolor instanceof Array ? settings.recolor : []
   readonly property var pinnedItems: bucket("pinned")
   readonly property var drawerItems: bucket("drawer")
   readonly property var allItems: bucket("all")
@@ -140,12 +141,11 @@ BarWidget {
     return String(icon || "")
   }
 
-  // Symbolic icons ship a fixed fill (often near-white) that the host is meant
-  // to recolor to its foreground; detect them by the freedesktop "-symbolic"
-  // name suffix so they can be tinted instead of rendered as-is.
-  function iconIsSymbolic(icon) {
-    var name = String(icon || "").split("?")[0]
-    return name.slice(-9) === "-symbolic"
+  // Monochrome icons ship a fixed fill that the host is meant to recolor to its
+  // foreground; detect them by name suffix so they can be tinted instead of
+  // rendered as-is. Lives in TrayModel so it is covered by the shell tests.
+  function iconIsMonochrome(icon) {
+    return TrayModel.iconIsMonochrome(icon)
   }
 
   function trayTooltip(item) {
@@ -180,10 +180,23 @@ BarWidget {
     return result
   }
 
-  function persistTrayState(pinned, hidden) {
+  function persistTrayState(pinned, hidden, recolored) {
     if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
     var id = root.moduleName || "omarchy.tray"
-    root.bar.shell.updateEntryInline(id, { id: id, pinned: pinned, hidden: hidden })
+    root.bar.shell.updateEntryInline(id, { id: id, pinned: pinned, hidden: hidden, recolor: recolored })
+  }
+
+  // Not every app that ships a monochrome icon says so in its name, and the
+  // shade it picks may be unreadable on a given bar: Solaar asks for the themed
+  // "battery-full", which Yaru draws at #333 for a light panel. Nothing in the
+  // name or the protocol distinguishes that from an icon meant to keep its
+  // colors, so this stays a per-item choice rather than a guess.
+  function toggleRecolor(iid) {
+    var r = recoloredIds.slice()
+    var idx = r.indexOf(iid)
+    if (idx !== -1) r.splice(idx, 1)
+    else r.push(iid)
+    persistTrayState(pinnedIds.slice(), hiddenIds.slice(), r)
   }
 
   function togglePin(iid) {
@@ -195,7 +208,7 @@ BarWidget {
       var hi = h.indexOf(iid)
       if (hi !== -1) h.splice(hi, 1)
     }
-    persistTrayState(p, h)
+    persistTrayState(p, h, recoloredIds.slice())
   }
 
   function toggleHide(iid) {
@@ -207,7 +220,7 @@ BarWidget {
       var pi = p.indexOf(iid)
       if (pi !== -1) p.splice(pi, 1)
     }
-    persistTrayState(p, h)
+    persistTrayState(p, h, recoloredIds.slice())
   }
 
   visible: pinnedItems.length > 0 || drawerCount > 0
@@ -418,7 +431,7 @@ BarWidget {
       }
 
       Text {
-        text: "Pinned icons stay visible. Hidden icons never show."
+        text: "Pinned icons stay visible. Hidden icons never show. Tint recolors an icon that is too dark or too light to read."
         color: Qt.darker(root.foreground, 1.4)
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
@@ -456,6 +469,7 @@ BarWidget {
           }
           readonly property bool isPinned: root.pinnedIds.indexOf(itemId) !== -1
           readonly property bool isHidden: root.hiddenIds.indexOf(itemId) !== -1
+          readonly property bool isRecolored: root.recoloredIds.indexOf(itemId) !== -1
 
           TrayIcon {
             id: rowIcon
@@ -464,13 +478,14 @@ BarWidget {
             width: 16
             height: 16
             icon: rowRoot.modelData.icon
+            forceRecolor: rowRoot.isRecolored
           }
 
           Text {
             anchors.verticalCenter: parent.verticalCenter
             anchors.left: rowIcon.right
             anchors.leftMargin: Style.space(10)
-            anchors.right: rowHideBtn.left
+            anchors.right: rowTintBtn.left
             anchors.rightMargin: Style.space(8)
             text: rowRoot.displayName
             color: root.foreground
@@ -484,13 +499,28 @@ BarWidget {
             anchors.verticalCenter: parent.verticalCenter
             anchors.right: parent.right
             iconText: "\uf08d"
-            text: rowRoot.isPinned ? "Unpin" : "Pin"
+            tooltipText: rowRoot.isPinned ? "Unpin" : "Pin"
+            selected: rowRoot.isPinned
             foreground: root.foreground
             horizontalPadding: 8
             verticalPadding: 3
             iconSize: Style.font.bodySmall
-            fontSize: Style.font.bodySmall
             onClicked: root.togglePin(rowRoot.itemId)
+          }
+
+          Button {
+            id: rowTintBtn
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: rowHideBtn.left
+            anchors.rightMargin: Style.space(6)
+            iconText: "\uf043"
+            tooltipText: rowRoot.isRecolored ? "Remove tint" : "Tint"
+            selected: rowRoot.isRecolored
+            foreground: root.foreground
+            horizontalPadding: 8
+            verticalPadding: 3
+            iconSize: Style.font.bodySmall
+            onClicked: root.toggleRecolor(rowRoot.itemId)
           }
 
           Button {
@@ -499,12 +529,12 @@ BarWidget {
             anchors.right: rowPinBtn.left
             anchors.rightMargin: Style.space(6)
             iconText: "\uf06e"
-            text: rowRoot.isHidden ? "Show" : "Hide"
+            tooltipText: rowRoot.isHidden ? "Show" : "Hide"
+            selected: rowRoot.isHidden
             foreground: root.foreground
             horizontalPadding: 8
             verticalPadding: 3
             iconSize: Style.font.bodySmall
-            fontSize: Style.font.bodySmall
             onClicked: root.toggleHide(rowRoot.itemId)
           }
         }
@@ -760,13 +790,14 @@ BarWidget {
     }
   }
 
-  // Renders a tray icon, recoloring symbolic icons to the bar foreground so
-  // they stay visible on any theme (a raw symbolic icon keeps its baked-in
+  // Renders a tray icon, recoloring monochrome icons to the bar foreground so
+  // they stay visible on any theme (a raw monochrome icon keeps its baked-in
   // fill and disappears against a matching background).
   component TrayIcon: Item {
     id: trayIconRoot
     required property var icon
-    readonly property bool symbolic: root.iconIsSymbolic(icon)
+    property bool forceRecolor: false
+    readonly property bool symbolic: forceRecolor || root.iconIsMonochrome(icon)
 
     Image {
       id: trayIconImage
@@ -782,9 +813,25 @@ BarWidget {
       layer.enabled: trayIconRoot.symbolic
     }
 
+    // Colorization multiplies the target color by the source's luminance, so it
+    // can only reach the foreground from a near-white fill: #333 comes out at
+    // #2b2b2b however it is tinted. Symbolic icons are not required to be light
+    // — Solaar asks for the themed "battery-full", which Yaru draws at #333 —
+    // so flatten the fill to white first and let the second pass land on the
+    // exact foreground. Brightness is applied after colorization within a single
+    // MultiEffect, so this has to be two.
     MultiEffect {
+      id: trayIconWhitened
       anchors.fill: trayIconImage
       source: trayIconImage
+      visible: false
+      layer.enabled: trayIconRoot.symbolic
+      brightness: 1.0
+    }
+
+    MultiEffect {
+      anchors.fill: trayIconImage
+      source: trayIconWhitened
       visible: trayIconRoot.symbolic
       colorization: 1.0
       colorizationColor: root.foreground
@@ -809,6 +856,7 @@ BarWidget {
       width: Style.space(12)
       height: Style.space(12)
       icon: trayItemRoot.modelData.icon
+      forceRecolor: root.recoloredIds.indexOf(String(trayItemRoot.modelData.id || "")) !== -1
     }
 
     MouseArea {
