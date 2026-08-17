@@ -4,6 +4,7 @@ import Quickshell.Io
 import Quickshell.Services.Pam
 import Quickshell.Wayland
 import qs.Commons
+import "FingerprintModel.js" as FingerprintModel
 
 Item {
   id: root
@@ -22,6 +23,9 @@ Item {
   property bool fingerprintAuthenticating: false
   property bool passwordPamConfigured: false
   property bool fingerprintConfigured: false
+  property int fingerprintErrorStreak: 0
+  property bool fingerprintAttemptSettled: false
+  property bool sleepPending: false
   property bool previewVisible: false
   property string enteredPassword: ""
   property string pendingPassword: ""
@@ -36,6 +40,10 @@ Item {
 
   readonly property bool locked: lockRequested || sessionLock.locked || sessionLock.secure
   readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating
+  // Three consecutive device errors is past any transient claim conflict but
+  // still lands within seconds of a wake, so the notice appears quickly. The
+  // streak resets the moment a verify prompt proves the device came back.
+  readonly property bool fingerprintUnavailable: fingerprintConfigured && fingerprintErrorStreak >= 3
 
   function realScreenCount() {
     var screens = Quickshell.screens || []
@@ -120,6 +128,7 @@ Item {
     failedAttempts = 0
     authenticatingPassword = false
     fingerprintAuthenticating = false
+    fingerprintErrorStreak = 0
     fingerprintRetryTimer.stop()
     if (passwordPam.active) passwordPam.abort()
     if (fingerprintPam.active) fingerprintPam.abort()
@@ -207,24 +216,63 @@ Item {
   }
 
   function startFingerprint() {
-    if (!lockRequested || !sessionLock.secure || !fingerprintConfigured) return
+    if (!lockRequested || !sessionLock.secure || !fingerprintConfigured || sleepPending) return
     if (fingerprintPam.active || fingerprintAuthenticating) return
 
     fingerprintAuthenticating = true
+    fingerprintAttemptSettled = false
     if (!fingerprintPam.start()) {
       fingerprintAuthenticating = false
+      scheduleFingerprintRetry(true)
     }
+  }
+
+  // One PAM attempt can surface both an error signal and an error completion,
+  // so settle each attempt exactly once — a single failure must not advance
+  // the backoff streak twice.
+  function scheduleFingerprintRetry(deviceError) {
+    if (fingerprintAttemptSettled) return
+    fingerprintAttemptSettled = true
+
+    if (!lockRequested || !fingerprintConfigured || sleepPending) return
+
+    fingerprintErrorStreak = deviceError ? fingerprintErrorStreak + 1 : 0
+    fingerprintRetryTimer.interval = FingerprintModel.retryDelayMs(fingerprintErrorStreak)
+    fingerprintRetryTimer.restart()
   }
 
   function handleFingerprintFinished(result) {
     fingerprintAuthenticating = false
 
-    if (!lockRequested) return
     if (result === PamResult.Success) {
-      finishUnlock()
-    } else if (fingerprintConfigured) {
-      fingerprintRetryTimer.restart()
+      if (lockRequested) finishUnlock()
+      return
     }
+
+    scheduleFingerprintRetry(result === PamResult.Error)
+  }
+
+  // pam_fprintd must release its device claim while the sensor is still awake:
+  // a verify interrupted by fprintd's pre-sleep device suspension errors with
+  // "Cannot run while suspended", the follow-up release can fail on the busy
+  // device, and the wedged claim then blocks every attempt after resume. So
+  // park fingerprint auth for the whole suspend window instead of racing it.
+  function beginSleepHold() {
+    sleepPending = true
+    fingerprintRetryTimer.stop()
+    if (fingerprintPam.active) fingerprintPam.abort()
+    fingerprintAuthenticating = false
+    sleepProbeTimer.heldForMs = 0
+    sleepProbeTimer.lastTickAt = Date.now()
+    sleepProbeTimer.restart()
+  }
+
+  function endSleepHold() {
+    if (!sleepPending) return
+    sleepPending = false
+    sleepProbeTimer.stop()
+    fingerprintErrorStreak = 0
+    startFingerprint()
   }
 
   WlSessionLock {
@@ -271,6 +319,7 @@ Item {
         backgroundPath: root.backgroundPath
         backgroundVersion: root.backgroundVersion
         fingerprintConfigured: root.fingerprintConfigured
+        fingerprintUnavailable: root.fingerprintUnavailable
         authenticatingPassword: root.authenticatingPassword
         failureMessage: root.failureMessage
         failedAttempts: root.failedAttempts
@@ -301,6 +350,7 @@ Item {
       backgroundPath: root.backgroundPath
       backgroundVersion: root.backgroundVersion
       fingerprintConfigured: root.fingerprintConfigured
+      fingerprintUnavailable: root.fingerprintUnavailable
       authenticatingPassword: false
       failureMessage: ""
       failedAttempts: 0
@@ -343,21 +393,48 @@ Item {
     config: "omarchy-lock-fingerprint"
     user: root.userName
 
+    // The verify prompt ("Place your finger…") only arrives once the device
+    // claim landed and the verify is live, so it is the earliest proof of a
+    // recovered sensor — reset the backoff without waiting for a match.
+    onPamMessage: {
+      if (!messageIsError && root.fingerprintErrorStreak > 0) root.fingerprintErrorStreak = 0
+    }
+
     onCompleted: function(result) {
       root.handleFingerprintFinished(result)
     }
 
     onError: function(error) {
       root.fingerprintAuthenticating = false
-      if (root.lockRequested && root.fingerprintConfigured) fingerprintRetryTimer.restart()
+      root.scheduleFingerprintRetry(true)
     }
   }
 
   Timer {
     id: fingerprintRetryTimer
-    interval: 250
+    interval: FingerprintModel.MATCH_RETRY_MS
     repeat: false
     onTriggered: root.startFingerprint()
+  }
+
+  // The sleep monitor's resume notification is the fast path out of a sleep
+  // hold; this probe is the fallback for one that never arrives. Monotonic
+  // timers freeze across suspend, so a wall-clock gap between ticks marks the
+  // resume, and a budget of awake time bounds a hold whose suspend was
+  // cancelled after the announcement.
+  Timer {
+    id: sleepProbeTimer
+    interval: 2000
+    repeat: true
+    property double lastTickAt: 0
+    property double heldForMs: 0
+    onTriggered: {
+      var now = Date.now()
+      var gap = now - lastTickAt
+      lastTickAt = now
+      heldForMs += interval
+      if (gap > interval + 8000 || heldForMs > 120000) root.endSleepHold()
+    }
   }
 
   Process {
@@ -530,10 +607,22 @@ Item {
         realScreens: root.realScreenCount(),
         passwordPam: root.passwordPamConfigured,
         fingerprint: root.fingerprintConfigured,
+        fingerprintUnavailable: root.fingerprintUnavailable,
+        sleepPending: root.sleepPending,
         authenticating: root.authenticating,
         lastEvent: root.lastEvent,
         lastEventAt: root.lastEventAt
       })
+    }
+
+    function prepareForSleep(): string {
+      root.beginSleepHold()
+      return "ok"
+    }
+
+    function resumedFromSleep(): string {
+      root.endSleepHold()
+      return "ok"
     }
 
     function preview(): string {
