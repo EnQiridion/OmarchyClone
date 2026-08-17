@@ -1,7 +1,77 @@
 #!/bin/bash
 
-# omarchy:summary=Toggle dedicated vs integrated GPU mode via supergfxd (for hybrid gpu laptops, like Asus G14).
+# omarchy:summary=Toggle dedicated vs integrated GPU mode on supported hybrid laptops.
 # omarchy:requires-sudo=true
+
+toggle_t2_hybrid_gpu() {
+  local config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+  local gmux_conf="${OMARCHY_T2_GMUX_CONF:-/etc/modprobe.d/apple-gmux.conf}"
+  local dpm_rule="${OMARCHY_T2_DGPU_RULE:-/etc/udev/rules.d/30-omarchy-t2-amdgpu-pm.rules}"
+  local renderer_env="${OMARCHY_T2_RENDERER_ENV:-$config_home/uwsm/env-hyprland.d/20-omarchy-t2-gpu}"
+  local renderer_source="$OMARCHY_PATH/default/uwsm/env-hyprland.d/20-omarchy-t2-gpu"
+  local force_igd prompt
+  local -a rebuild
+
+  if [[ -f $gmux_conf ]] && grep -Eq '^[[:space:]]*options[[:space:]]+apple-gmux[[:space:]].*force_igd=(y|Y|1)([[:space:]]|$)' "$gmux_conf"; then
+    force_igd=n
+    prompt="Enable dedicated GPU and reboot?"
+  else
+    force_igd=y
+    prompt="Use integrated low-power mode and reboot?"
+  fi
+
+  if gum confirm "$prompt"; then
+    sudo mkdir -p "$(dirname "$gmux_conf")" "$(dirname "$dpm_rule")"
+
+    if ! echo "options apple-gmux force_igd=$force_igd" | sudo tee "$gmux_conf" >/dev/null; then
+      echo "Could not write $gmux_conf. Graphics mode unchanged." >&2
+      exit 1
+    fi
+
+    if [[ $force_igd == "y" ]]; then
+      if ! echo 'SUBSYSTEM=="drm", DRIVERS=="amdgpu", ATTR{device/power_dpm_force_performance_level}="low"' | sudo tee "$dpm_rule" >/dev/null; then
+        echo "Could not write $dpm_rule. Graphics mode change incomplete." >&2
+        exit 1
+      fi
+
+      if ! install -Dm644 "$renderer_source" "$renderer_env"; then
+        echo "Could not install $renderer_env. Graphics mode change incomplete." >&2
+        exit 1
+      fi
+    elif ! sudo rm -f "$dpm_rule"; then
+      echo "Could not remove $dpm_rule. Graphics mode change incomplete." >&2
+      exit 1
+    elif ! rm -f "$renderer_env"; then
+      echo "Could not remove $renderer_env. Graphics mode change incomplete." >&2
+      exit 1
+    fi
+
+    # apple-gmux binds an ACPI device every T2 Mac has, so autodetect pulls it
+    # into the initramfs and udev loads it there, reading the bundled copy of
+    # /etc/modprobe.d. Without a rebuild the reboot lands in the old mode.
+    if omarchy-cmd-present limine-mkinitcpio; then
+      rebuild=(limine-mkinitcpio)
+    else
+      rebuild=(mkinitcpio -P)
+    fi
+
+    # Rebooting on a half-written boot image is how a machine stops booting.
+    if ! sudo "${rebuild[@]}"; then
+      echo "Boot image rebuild failed. Not rebooting." >&2
+      exit 1
+    fi
+
+    omarchy-system-reboot
+  fi
+}
+
+pci_devices="$(lspci -nn)"
+if grep -q '106b:180[12]' <<<"$pci_devices" &&
+  grep -q 'VGA compatible controller.*\[8086:' <<<"$pci_devices" &&
+  grep -q 'VGA compatible controller.*\[1002:' <<<"$pci_devices"; then
+  toggle_t2_hybrid_gpu
+  exit
+fi
 
 if omarchy-cmd-missing supergfxctl; then
   omarchy-pkg-add supergfxctl
