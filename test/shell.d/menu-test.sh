@@ -463,9 +463,127 @@ assert(
   /function setActiveMenu\(id, pushHistory, fromPointer\)[\s\S]*if \(fromPointer\) pointerGate\.allowInitialSample\(\)\s*else root\.disarmPointer\(\)/.test(menuQml),
   'menu route changes only accept an initial pointer sample for mouse activation'
 )
+// Navigation keys are configuration now, so the dispatch must go through the
+// bindings rather than test Qt.Key_* directly. Page scrolling in particular was
+// lost once when the chain was rewritten and nothing here noticed.
 assert(
-  /\(event\.key === Qt\.Key_Backspace \|\| event\.key === Qt\.Key_Left\) && !root\.filterText[\s\S]*root\.goBack\(\)/.test(menuQml),
-  'menu Left key follows empty-filter Backspace navigation'
+  /checkKeyBinding\("back", event\)[\s\S]{0,80}root\.goBack\(\)/.test(menuQml)
+    && !/Qt\.Key_Backspace \|\| event\.key === Qt\.Key_Left/.test(menuQml),
+  'menu back navigation is driven by the back binding, not a hardcoded key test'
+)
+assert(
+  /checkKeyBinding\("pageNext", event\)[\s\S]{0,80}root\.select\(6\)/.test(menuQml)
+    && /checkKeyBinding\("pagePrev", event\)[\s\S]{0,80}root\.select\(-6\)/.test(menuQml),
+  'menu still scrolls a page at a time, through the page bindings'
+)
+assert(
+  /function checkKeyBinding\(action, event\) \{\s*\n\s*return MenuModel\.bindingMatches\(root\.keyBindings\[action\], event, root\.filterText\.length > 0\)/.test(menuQml),
+  'menu delegates keybinding matching to the shared model'
+)
+assert(
+  !/Qt\.Key_Down|Qt\.Key_Up|Qt\.Key_PageUp|Qt\.Key_PageDown|Qt\.Key_Return/.test(menuQml),
+  'menu keeps no second copy of the navigation keys as Qt.Key_ constants'
+)
+
+// Escape and Delete are deliberately not bindable; a binding that shadowed
+// Escape could leave a user with no way to close the menu.
+assert(
+  /event\.key === Qt\.Key_Escape/.test(menuQml) && /event\.key === Qt\.Key_Delete/.test(menuQml),
+  'menu keeps Escape and Delete out of the binding table'
+)
+
+// --- keybindings --------------------------------------------------------
+
+const keybindingsJsonc = `
+{
+  "keybindings": {
+    "next": [{"key":"Down"}, {"key":"J","mods":"Control"}],
+    "back": [{"key":"Left","whenFilterEmpty":true}, {"key":"H","mods":"Control|Shift"}],
+  },
+  "personal": {"label":"Personal"},
+}
+`
+
+// A keybindings block is menu-wide configuration. Parsed as an entry it becomes
+// an empty submenu sitting on the root menu, searchable and routable.
+const withKeybindings = menu.parseMenuJsonc(keybindingsJsonc)
+assertDeepEqual(
+  withKeybindings.map(entry => entry.id),
+  ['personal'],
+  'menu ignores the top-level keybindings key when reading entries'
+)
+assertEqual(
+  menu.parseMenuJsonc('{"items":{"keybindings":{"label":"Keys"}}}').length,
+  1,
+  'menu still accepts an entry called keybindings under an explicit items wrapper'
+)
+
+const parsedBindings = menu.parseMenuKeybindings(keybindingsJsonc)
+assertDeepEqual(
+  parsedBindings.next,
+  [
+    { key: 0x01000015, modifiers: 0, whenFilterEmpty: false },
+    { key: 0x4a, modifiers: 0x04000000, whenFilterEmpty: false }
+  ],
+  'menu resolves key names and modifiers into Qt values'
+)
+assertDeepEqual(
+  parsedBindings.back,
+  [
+    { key: 0x01000012, modifiers: 0, whenFilterEmpty: true },
+    { key: 0x48, modifiers: 0x04000000 | 0x02000000, whenFilterEmpty: false }
+  ],
+  'menu carries whenFilterEmpty and joins mods on "|"'
+)
+assertEqual(menu.parseMenuKeybindings('{"personal":{}}'), null, 'menu keybindings are absent when the block is')
+assertEqual(menu.parseMenuKeybindings('{ not json'), null, 'menu keybindings drop out when the file fails to parse')
+
+// A typo would otherwise resolve to key 0 and bind nothing in silence.
+const warnings = []
+const realWarn = console.warn
+console.warn = message => warnings.push(message)
+const typo = menu.parseMenuKeybindings('{"keybindings":{"next":[{"key":"Dwon"},{"key":"Up"}]}}')
+console.warn = realWarn
+assertEqual(typo.next.length, 1, 'menu drops a binding whose key name does not resolve')
+assertEqual(warnings.length, 1, 'menu warns about an unresolvable key name')
+
+const mergedBindings = menu.mergeKeybindings(
+  menu.normalizeKeybindings(menu.defaultKeybindings),
+  menu.normalizeKeybindings({ next: [{ key: 'J', mods: 'Control' }], back: [] })
+)
+assertEqual(mergedBindings.next.length, 1, 'menu keybindings replace a whole action rather than appending to it')
+assertEqual(mergedBindings.back.length, 0, 'menu keybindings treat an empty list as unbinding the action')
+assertEqual(mergedBindings.prev[0].key, 0x01000013, 'menu keybindings leave actions the user did not list alone')
+
+const ctrlJ = { key: 0x4a, modifiers: 0x04000000 }
+assert(menu.bindingMatches(parsedBindings.next, ctrlJ, false), 'menu matches a modified binding')
+assert(
+  !menu.bindingMatches(parsedBindings.next, { key: 0x4a, modifiers: 0x04000000 | 0x02000000 }, false),
+  'menu requires an exact modifier match so Ctrl+Shift+J does not fire Ctrl+J'
+)
+assert(!menu.bindingMatches(parsedBindings.next, { key: 0x4a, modifiers: 0 }, false), 'menu does not fire a modified binding on the bare key')
+
+// Ctrl+H going back mid-search is the reason whenFilterEmpty is per binding
+// rather than a property of the back action.
+const left = { key: 0x01000012, modifiers: 0 }
+const ctrlShiftH = { key: 0x48, modifiers: 0x04000000 | 0x02000000 }
+assert(menu.bindingMatches(parsedBindings.back, left, false), 'menu acts on a whenFilterEmpty binding when nothing is typed')
+assert(!menu.bindingMatches(parsedBindings.back, left, true), 'menu holds a whenFilterEmpty binding back while filtering')
+assert(menu.bindingMatches(parsedBindings.back, ctrlShiftH, true), 'menu still fires an unflagged binding of the same action while filtering')
+
+// The shipped block is the source of truth; the constant is only the fallback
+// for an unreadable default file, so both have to cover the whole dispatch.
+const shippedBindings = menu.parseMenuKeybindings(defaultMenuJsonc)
+const dispatchedActions = [...menuQml.matchAll(/checkKeyBinding\("(\w+)"/g)].map(match => match[1])
+assertDeepEqual(
+  dispatchedActions.filter(action => !shippedBindings[action]),
+  [],
+  'menu ships a default binding for every action its key dispatch calls'
+)
+assertDeepEqual(
+  dispatchedActions.filter(action => !menu.defaultKeybindings[action]),
+  [],
+  'menu keybinding fallback covers every action its key dispatch calls'
 )
 assert(
   /PointerMoveGate\s*\{[\s\S]*id: pointerGate[\s\S]*referenceItem: card[\s\S]*\}/.test(menuQml),

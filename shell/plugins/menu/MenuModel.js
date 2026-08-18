@@ -4,6 +4,27 @@ function stripJsonc(raw) {
     .replace(/,(\s*[}\]])/g, "$1")
 }
 
+// Menu entries and keybindings come out of the same file, so both read it
+// through here rather than each stripping and parsing it their own way.
+// Anything that is not a JSON object — including a file that fails to parse —
+// comes back null, and the caller falls back to contributing nothing.
+function parseJsoncObject(raw) {
+  var stripped = stripJsonc(raw)
+  if (!stripped.trim()) return null
+
+  var parsed
+  try {
+    parsed = JSON.parse(stripped)
+  } catch (e) {
+    return null
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null
+  return parsed
+}
+
+// Top-level keys that configure the menu rather than declare a row.
+var RESERVED_TOP_LEVEL_KEYS = { keybindings: true }
+
 function normalizeAliases(value) {
   if (Array.isArray(value)) return value.filter(function(v) { return v })
   if (typeof value === "string" && value) return [value]
@@ -40,22 +61,19 @@ function normalizeItem(id, raw) {
 }
 
 function parseMenuJsonc(raw) {
-  var stripped = stripJsonc(raw)
-  if (!stripped.trim()) return []
+  var parsed = parseJsoncObject(raw)
+  if (!parsed) return []
 
-  var parsed
-  try {
-    parsed = JSON.parse(stripped)
-  } catch (e) {
-    return []
-  }
-  if (typeof parsed !== "object" || parsed === null) return []
-
-  var source = (parsed.items && typeof parsed.items === "object" && !Array.isArray(parsed.items))
-    ? parsed.items
-    : parsed
+  var wrapped = parsed.items && typeof parsed.items === "object" && !Array.isArray(parsed.items)
+  var source = wrapped ? parsed.items : parsed
   var out = []
   for (var id in source) {
+    // Only the flat form needs the carve-out: an explicit items wrapper already
+    // scopes the entries, so a row genuinely called "keybindings" still works
+    // there. Without this, a keybindings block becomes an empty submenu on the
+    // root menu, searchable and routable.
+    if (!wrapped && RESERVED_TOP_LEVEL_KEYS.hasOwnProperty(id)) continue
+
     var entry = source[id]
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
     out.push(normalizeItem(id, entry))
@@ -490,11 +508,149 @@ function guardScript(items) {
   return guards ? guardPrelude(guards) + guards : ""
 }
 
+// --- keybindings -------------------------------------------------------
+
+// Menu navigation is data, not code: the shipped bindings are the keybindings
+// block of default/omarchy/omarchy-menu.jsonc, and the user's extension
+// overrides them one action at a time. DEFAULT_KEYBINDINGS is only the fallback
+// for a default file that is missing or unparseable — the same job
+// builtinShellConfig does in shell.qml — so it is written in the schema a user
+// writes and resolved through the same code path rather than hand-encoded.
+var DEFAULT_KEYBINDINGS = {
+  next: [{ key: "Down" }],
+  prev: [{ key: "Up" }],
+  pageNext: [{ key: "PageDown" }],
+  pagePrev: [{ key: "PageUp" }],
+  activate: [{ key: "Return" }, { key: "Enter" }, { key: "Right" }],
+  back: [{ key: "Backspace", whenFilterEmpty: true }, { key: "Left", whenFilterEmpty: true }]
+}
+
+// Qt.Key_* values, spelled out because Node loads this file too and has no Qt.
+// Names are the Qt.Key_ constants without the prefix, keyed lower-case so the
+// lookup is case-insensitive. Letters, digits and punctuation typed as a single
+// character resolve to themselves, so only the named keys need to be listed.
+var KEY_NAME_MAP = {
+  // navigation
+  "up": 0x01000013, "down": 0x01000015, "left": 0x01000012, "right": 0x01000014,
+  "pageup": 0x01000016, "pagedown": 0x01000017, "home": 0x01000010, "end": 0x01000011,
+  // editing and activation
+  "return": 0x01000004, "enter": 0x01000005, "escape": 0x01000000, "space": 0x20,
+  "tab": 0x01000001, "backtab": 0x01000002, "backspace": 0x01000003, "delete": 0x01000007,
+  "insert": 0x01000006,
+  // locks and system
+  "capslock": 0x01000024, "numlock": 0x01000025, "scrolllock": 0x01000026, "print": 0x01000009,
+  "pause": 0x01000008, "menu": 0x01000055, "help": 0x01000058,
+  // function keys
+  "f1": 0x01000030, "f2": 0x01000031, "f3": 0x01000032, "f4": 0x01000033,
+  "f5": 0x01000034, "f6": 0x01000035, "f7": 0x01000036, "f8": 0x01000037,
+  "f9": 0x01000038, "f10": 0x01000039, "f11": 0x0100003a, "f12": 0x0100003b,
+  // punctuation, under the names the Hyprland bindings already use
+  "minus": 0x2d, "equal": 0x3d, "comma": 0x2c, "period": 0x2e,
+  "semicolon": 0x3b, "slash": 0x2f, "backslash": 0x5c, "apostrophe": 0x27,
+  "quoteleft": 0x60, "bracketleft": 0x5b, "bracketright": 0x5d
+}
+
+// Alacritty's modifier words — the vocabulary config/alacritty/alacritty.toml
+// already writes ("mods = Alt|Shift") — mapped onto Qt.KeyboardModifier flags.
+var MODIFIER_MAP = {
+  "shift": 0x02000000,
+  "control": 0x04000000,
+  "alt": 0x08000000,
+  "super": 0x10000000
+}
+
+function resolveKeyName(name) {
+  var text = String(name === undefined || name === null ? "" : name)
+  if (!text) return 0
+
+  var lower = text.toLowerCase()
+  if (KEY_NAME_MAP.hasOwnProperty(lower)) return KEY_NAME_MAP[lower]
+  if (text.length === 1) return text.toUpperCase().charCodeAt(0)
+  return 0
+}
+
+// mods is Alacritty's "|"-joined string; an array of the same words is taken too.
+function resolveModifiers(spec) {
+  if (!spec) return 0
+
+  var parts = Array.isArray(spec) ? spec : String(spec).split("|")
+  var mask = 0
+  for (var i = 0; i < parts.length; i++) {
+    var name = String(parts[i]).trim().toLowerCase()
+    if (MODIFIER_MAP.hasOwnProperty(name)) mask |= MODIFIER_MAP[name]
+    else if (name) console.warn("menu keybindings: unknown modifier " + parts[i])
+  }
+  return mask
+}
+
+// Resolve a keybindings block into the {action: [{key, modifiers,
+// whenFilterEmpty}]} form the dispatch matches against. An action listed with
+// an empty array unbinds it, so a default can be dropped without replacing it;
+// an action not listed at all keeps whatever the defaults bound.
+function normalizeKeybindings(source) {
+  if (!source || typeof source !== "object" || Array.isArray(source)) return null
+
+  var out = {}
+  for (var action in source) {
+    var specs = source[action]
+    if (!Array.isArray(specs)) continue
+
+    var combos = []
+    for (var i = 0; i < specs.length; i++) {
+      var spec = specs[i]
+      if (!spec || typeof spec !== "object" || Array.isArray(spec)) continue
+
+      // A typo would otherwise bind nothing in silence, and the row it was
+      // meant to drive just stops answering.
+      var key = resolveKeyName(spec.key)
+      if (!key) {
+        console.warn("menu keybindings: unknown key " + spec.key + " for " + action)
+        continue
+      }
+
+      combos.push({ key: key, modifiers: resolveModifiers(spec.mods), whenFilterEmpty: !!spec.whenFilterEmpty })
+    }
+    out[action] = combos
+  }
+  return out
+}
+
+function parseMenuKeybindings(raw) {
+  var parsed = parseJsoncObject(raw)
+  if (!parsed) return null
+  return normalizeKeybindings(parsed.keybindings)
+}
+
+function mergeKeybindings(defaults, user) {
+  var out = {}
+  var base = defaults || {}
+  for (var action in base) out[action] = base[action]
+  if (user) {
+    for (var override in user) out[override] = user[override]
+  }
+  return out
+}
+
+// Modifiers match exactly, so Ctrl+Shift+J never fires a Ctrl+J binding.
+// whenFilterEmpty is what keeps Left and Backspace from navigating out of a
+// search still being typed, while a modified key like Ctrl+H stays live.
+function bindingMatches(combos, event, filterHasText) {
+  if (!combos || !event) return false
+
+  for (var i = 0; i < combos.length; i++) {
+    var combo = combos[i]
+    if (combo.whenFilterEmpty && filterHasText) continue
+    if (event.key === combo.key && event.modifiers === combo.modifiers) return true
+  }
+  return false
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     guardReaders: GUARD_READERS,
     guardScript: guardScript,
     stripJsonc: stripJsonc,
+    parseJsoncObject: parseJsoncObject,
     normalizeAliases: normalizeAliases,
     normalizeItem: normalizeItem,
     parseMenuJsonc: parseMenuJsonc,
@@ -519,6 +675,11 @@ if (typeof module !== "undefined") {
     descriptionTextMatches: descriptionTextMatches,
     matchesQuery: matchesQuery,
     searchScore: searchScore,
-    displayRow: displayRow
+    displayRow: displayRow,
+    defaultKeybindings: DEFAULT_KEYBINDINGS,
+    normalizeKeybindings: normalizeKeybindings,
+    parseMenuKeybindings: parseMenuKeybindings,
+    mergeKeybindings: mergeKeybindings,
+    bindingMatches: bindingMatches
   }
 }

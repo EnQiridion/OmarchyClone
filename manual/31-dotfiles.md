@@ -56,6 +56,19 @@ The Omarchy menu (`Super + Space`) can be extended with your own rows by editing
 
 Reuse an existing id and you override that row instead of adding a new one. The file ships with all the available fields documented as comments.
 
+### Changing how you move around the menu
+
+The same file decides which keys drive the menu. Add a `keybindings` block to give an action extra keys — this keeps the arrow keys and adds the readline and vim ones next to them:
+
+```jsonc
+"keybindings": {
+  "next": [{"key":"Down"}, {"key":"J","mods":"Control"}, {"key":"N","mods":"Control"}],
+  "prev": [{"key":"Up"}, {"key":"K","mods":"Control"}, {"key":"P","mods":"Control"}],
+}
+```
+
+The actions are `next`, `prev`, `pageNext`, `pagePrev`, `activate` and `back`. Listing one replaces its keys outright, so include the arrows if you want to keep them; leave an action out and it stays as shipped. `mods` takes `Shift`, `Control`, `Alt` and `Super`, joined with `|`. Escape and Backspace keep their usual jobs and can't be reassigned. The menu picks the change up as soon as you save.
+
 ### Adding your own shell exports, functions, and aliases
 
 Omarchy ships with a bunch of ergonomic aliases and helpful functions, but it's very common to want to add your own. You should add both aliases, functions, and exports in `~/.bashrc`. This file will not be overwritten on updates. If you want to change any of the Omarchy defaults, you can also safely add them here.
