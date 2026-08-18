@@ -18,6 +18,10 @@ removed, so an inline trailing comment breaks the parse. A file that fails to
 parse contributes no entries — a broken user extension silently drops every
 user entry while the shipped menu keeps working.
 
+## File shape
+
+Almost every top-level key is an entry id, and `keybindings` is the exception: it configures the menu rather than declaring a row, and `parseMenuJsonc` skips it for that reason. Entries may also be nested under an explicit `items` key, in which case the carve-out does not apply and a row may be called `keybindings` like anything else. Nothing shipped uses the wrapper.
+
 ## Entry schema
 
 Entries are object keys. The dotted id is the tree: `trigger.share.file` is a
@@ -59,6 +63,27 @@ injected if neither file declares one.
 The sample extension at `config/omarchy/extensions/omarchy-menu.jsonc`
 (refreshed into `~/.config/`) documents the format in its header and ships
 only comments, so the default state adds nothing.
+
+## Keybindings
+
+The keys that drive the menu are data in the same two files as the rows, under the top-level `keybindings` key, mapping an action to the list of keys that trigger it:
+
+```jsonc
+"keybindings": {
+  "next":     [{"key":"Down"}, {"key":"J","mods":"Control"}],
+  "back":     [{"key":"Left","whenFilterEmpty":true}],
+}
+```
+
+The actions are `next`, `prev`, `pageNext`, `pagePrev` (six rows at a time), `activate` and `back`. A binding is an object, spelled the way `config/alacritty/alacritty.toml` spells one: `key` is a `Qt.Key_*` name without the prefix (`Down`, `Return`, `PageUp`, `F5`) or a single character, matched case-insensitively, and `mods` joins `Shift`, `Control`, `Alt` and `Super` with `|`. Modifiers must match exactly, so `Ctrl+Shift+J` never fires a `Ctrl+J` binding.
+
+`whenFilterEmpty` holds a binding back while the search box has text. It is why `Left` navigates out of a submenu but leaves a search alone, and why the same action can carry a modified key — `Ctrl+H` — that stays live mid-search.
+
+`mergeKeybindings` overlays the user's block on the defaults per action, the way `mergeMenuSources` does per entry: an action the user lists replaces its shipped keys outright, an action listed as `[]` is unbound, and an action left out keeps what the defaults bound. Resolution happens once per load, not per keystroke.
+
+Three things are handled ahead of every binding and cannot be rebound: `Escape` (clear the filter, then close), `Delete` (uninstall the selected app), and the filter-editing keys `Backspace` and `Ctrl+U` that `Util.editsFilter` owns. Because `editsFilter` answers first but only when the filter has text, a binding on `Backspace` still works on an empty filter — which is how the shipped `back` reaches it. Bindings are then tried in the fixed order above and the first match wins, so binding one key to two actions resolves by that order.
+
+`DEFAULT_KEYBINDINGS` in `MenuModel.js` is not the source of truth; the shipped bindings are the block in `default/omarchy/omarchy-menu.jsonc`. It exists so a default file that is missing or unparseable cannot leave the menu without a keyboard, the same job `builtinShellConfig` does for `shell.json` in `shell.qml`. An unresolvable key name warns and is dropped rather than binding key 0 in silence.
 
 ## Guards
 

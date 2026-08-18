@@ -19,6 +19,21 @@
   //                  goes dim, takes a ✓ and can no longer be selected. Install
   //                  rows use it so software already on the machine reads as
   //                  installed instead of vanishing from the list.
+  //
+  // "keybindings" is menu-wide configuration rather than a row, and is the one
+  // top-level key here that is not an ID. See docs/menu.md.
+
+  // Keys that drive the menu. The user extension overrides these one action at
+  // a time. Escape, Delete and the filter-editing keys are handled ahead of
+  // these and cannot be rebound.
+  "keybindings": {
+    "next":     [{"key":"Down"}],
+    "prev":     [{"key":"Up"}],
+    "pageNext": [{"key":"PageDown"}],
+    "pagePrev": [{"key":"PageUp"}],
+    "activate": [{"key":"Return"}, {"key":"Enter"}, {"key":"Right"}],
+    "back":     [{"key":"Backspace","whenFilterEmpty":true}, {"key":"Left","whenFilterEmpty":true}],
+  },
 
   // Root Menu
   "apps": {"icon":"󰀻","label":"Apps","aliases":["app","applications"],"provider":"apps"},
